@@ -101,7 +101,7 @@ const INFO: drm::driver::DriverInfo = drm::driver::DriverInfo {
     major: 1,
     minor: 0,
     patchlevel: 0,
-    name: c"aurora",
+    name: c"asahi", // local: the installed Mesa only knows this name
     desc: c"Aurora GPU for Apple AGX",
 };
 
