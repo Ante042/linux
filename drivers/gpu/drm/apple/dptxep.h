@@ -58,6 +58,11 @@ struct apple_epic_service;
 struct dptx_port {
 	struct dcp_dptx_caps caps;
 	bool enabled, connected;
+	/*
+	 * The last release of the display timed out. The firmware may have
+	 * carried it out late, so @connected may be stale.
+	 */
+	bool release_timed_out;
 	/* A published session closed; unlike initial discovery, this is terminal. */
 	bool closed;
 	struct completion enable_completion;
