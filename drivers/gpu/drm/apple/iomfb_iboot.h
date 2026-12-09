@@ -97,6 +97,9 @@ struct dcp_iboot {
 	/* USB-C: connect the sink anew when it stopped answering */
 	struct work_struct relink_work;
 	unsigned long relink_time;
+	/* USB-C: rate-limit reconnects on active-stream HPD bounces */
+	unsigned long hpd_bounce_time;
+	unsigned int hpd_bounce_count;
 	/*
 	 * The DPAV video interface started: SET_MODE again, or the
 	 * firmware's idle power off timer takes the link down 30 s later.
@@ -123,6 +126,7 @@ void t8152_typec_unregister(void);
 /* iomfb_iboot.c */
 int dcp_iboot_probe(struct apple_dcp *dcp);
 void dcp_iboot_remove(struct apple_dcp *dcp);
+int dcp_iboot_wait_audio_dma_idle(struct apple_dcp *dcp);
 int dcp_iboot_wait_hpd(struct dcp_iboot *ib);
 int dcp_iboot_get_modes(struct dcp_iboot *ib);
 
@@ -141,6 +145,7 @@ static inline void t8152_typec_register(struct device *dev) { }
 static inline void t8152_typec_unregister(void) { }
 static inline int dcp_iboot_probe(struct apple_dcp *dcp) { return -ENODEV; }
 static inline void dcp_iboot_remove(struct apple_dcp *dcp) { }
+static inline void dcp_iboot_av_started(struct dcp_iboot *ib) { }
 #endif
 
 #endif

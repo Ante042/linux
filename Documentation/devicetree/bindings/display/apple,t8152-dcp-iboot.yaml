@@ -101,6 +101,17 @@ properties:
           PHY resources are shared through apple,usb-c-ports.
       - items:
           - const: coproc
+          - const: coproc-psd
+          - const: dp-clock
+          - const: aux
+          - const: aux-ps
+        description:
+          Additional display controller with its PMGR2 PSD admission state
+          that also owns the shared ATC DisplayPort clock, AUX controller
+          and usb-c child nodes (on laptops where the main DCP drives an
+          internal panel).
+      - items:
+          - const: coproc
           - const: dp-clock
           - const: aux
           - const: aux-ps
@@ -215,6 +226,13 @@ properties:
     const: 2
 
   ranges: true
+
+  ports:
+    $ref: /schemas/graph.yaml#/properties/ports
+    properties:
+      port@0:
+        $ref: /schemas/graph.yaml#/properties/port
+        description: Connection to the DisplayPort/HDMI audio interface.
 
 patternProperties:
   "^usb-c@[0-9a-f]+$":

@@ -48,6 +48,7 @@ static int apple_nhi_cio_router_wake(struct tb_nhi *nhi)
 	struct apple_nhi *anhi = nhi_to_anhi(nhi);
 	struct tb_switch *sw = anhi->tb->root_switch;
 	struct tb_port *port;
+	u32 cable_info;
 	int cap, ret;
 
 	cap = tb_switch_find_vse_cap(sw, TB_VSE_CAP_APPLE);
@@ -60,10 +61,10 @@ static int apple_nhi_cio_router_wake(struct tb_nhi *nhi)
 		if (ret)
 			dev_warn(anhi->dev, "CIO port %u unlock failed: %d\n", port->port, ret);
 	}
-	ret = tb_sw_write(sw, &anhi->acio->current_cable_info, TB_CFG_SWITCH,
+	cable_info = apple_nhi_cable_info(anhi, anhi->acio->current_cable_info);
+	ret = tb_sw_write(sw, &cable_info, TB_CFG_SWITCH,
 			  cap + TB_VSE_CAP_APPLE_CABLE_INFO, 1);
-	dev_info(anhi->dev, "CIO cable word %#x written: %d\n", anhi->acio->current_cable_info,
-		 ret);
+	dev_info(anhi->dev, "CIO cable word %#x written: %d\n", cable_info, ret);
 	return ret;
 }
 
@@ -285,6 +286,7 @@ static int apple_nhi_cio_router_wake_t6050(struct tb_nhi *nhi)
 {
 	struct apple_nhi *anhi = nhi_to_anhi(nhi);
 	struct tb_switch *sw = anhi->tb->root_switch;
+	u32 cable_info;
 	int cap, ret;
 
 	apple_nhi_cio_wake_op_t6050(anhi, APPLE_CIO_T6050_WAKE_OP_A, 0);
@@ -292,10 +294,10 @@ static int apple_nhi_cio_router_wake_t6050(struct tb_nhi *nhi)
 	cap = tb_switch_find_vse_cap(sw, TB_VSE_CAP_APPLE);
 	if (cap < 0)
 		return cap;
-	ret = tb_sw_write(sw, &anhi->acio->current_cable_info, TB_CFG_SWITCH,
+	cable_info = apple_nhi_cable_info(anhi, anhi->acio->current_cable_info);
+	ret = tb_sw_write(sw, &cable_info, TB_CFG_SWITCH,
 			  cap + TB_VSE_CAP_APPLE_CABLE_INFO, 1);
-	dev_info(anhi->dev, "CIO cable word %#x written: %d\n", anhi->acio->current_cable_info,
-		 ret);
+	dev_info(anhi->dev, "CIO cable word %#x written: %d\n", cable_info, ret);
 	return ret;
 }
 
@@ -323,8 +325,7 @@ static void apple_nhi_cio_phy_put(struct apple_nhi *anhi)
 static void apple_nhi_cio_usb_bind(struct apple_nhi *anhi, bool bind)
 {
 	if (bind) {
-		if (!(of_machine_is_compatible("apple,j714s") ||
-		      of_machine_is_compatible("apple,j716c")))
+		if (!apple_t6050_sleep_described())
 			return;
 		anhi->cio_phy_usb = symbol_get(apple_t6050_phy_cio_usb);
 		if (anhi->cio_phy_usb)
@@ -449,7 +450,7 @@ static int apple_nhi_cio_bind(struct apple_nhi *anhi)
 	if (!cio_s2r)
 		return 0;
 	if (anhi->acio->hw == &apple_cio_t6050_hw &&
-	    (of_machine_is_compatible("apple,j714s") || of_machine_is_compatible("apple,j716c"))) {
+	    apple_t6050_sleep_described()) {
 		ret = apple_nhi_cio_bind_owner_t6050(anhi);
 		if (ret == -EPROBE_DEFER)
 			return ret;
@@ -459,7 +460,7 @@ static int apple_nhi_cio_bind(struct apple_nhi *anhi)
 		return 0;
 	}
 	if (anhi->acio->hw != &apple_cio_t8132_hw ||
-	    !of_machine_is_compatible("apple,j713"))
+	    !apple_t8132_cio_sleep())
 		return 0;
 	ret = apple_nhi_cio_bind_owner(anhi);
 	if (ret == -EPROBE_DEFER)
@@ -910,9 +911,8 @@ static int apple_nhi_cio_power_off_t6050(struct apple_nhi *anhi)
 		apple_cio_cpu_halt(acio);
 		if (ret)
 			return ret;
-		/* J714s and J716c hold LSTX high through sleep; do not read the halted rc block. */
-		ret = apple_cio_lstx_hold(acio, of_machine_is_compatible("apple,j714s") ||
-					  of_machine_is_compatible("apple,j716c"));
+		/* The T6050 sleep holds LSTX high through it; do not read the halted rc block. */
+		ret = apple_cio_lstx_hold(acio, apple_t6050_sleep_described());
 		if (ret)
 			return ret;
 	}
@@ -920,8 +920,7 @@ static int apple_nhi_cio_power_off_t6050(struct apple_nhi *anhi)
 	if (ret < 0)
 		return ret;
 	/* Held on by its DART: taken down here, before the PHY's shutdown, as macOS does. */
-	if (ret && (of_machine_is_compatible("apple,j714s") ||
-		    of_machine_is_compatible("apple,j716c"))) {
+	if (ret && apple_t6050_sleep_described()) {
 		int down = apple_nhi_cio_router_pd_set(anhi, false);
 
 		if (!down) {
@@ -967,7 +966,7 @@ static int apple_nhi_cio_suspend_t6050(struct apple_nhi *anhi)
 	 * its DART's clock protection by now, as macOS does before this gate. A sleep refused
 	 * below powers it again here, before the PCIe-C port's resume starts the port from cold.
 	 */
-	if ((of_machine_is_compatible("apple,j714s") || of_machine_is_compatible("apple,j716c"))) {
+	if (apple_t6050_sleep_described()) {
 		struct device *pd = anhi->acio->pd_list->pd_devs[apple_nhi_cio_tunnel_pd[0]];
 		int held, on, ps;	/* TEST */
 
@@ -984,8 +983,7 @@ static int apple_nhi_cio_suspend_t6050(struct apple_nhi *anhi)
 	if (ret) {
 		/* TEST (J714s): the router is awake again: its tunnel's USB host comes off it first. */
 		apple_nhi_cio_usb_park(anhi, "after the refused sleep");
-		if ((of_machine_is_compatible("apple,j714s") ||
-		     of_machine_is_compatible("apple,j716c")) &&
+		if (apple_t6050_sleep_described() &&
 		    apple_nhi_cio_domains_t6050(anhi, apple_nhi_cio_tunnel_pd,
 						ARRAY_SIZE(apple_nhi_cio_tunnel_pd), true) < 0)
 			dev_err(anhi->dev, "T6050 sleep: the tunnelled PCIe's domain not back after the refused sleep: the PCIe-C port's resume follows all the same\n");
