@@ -4748,6 +4748,12 @@ VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con)
 	schedule_work(&con->bl_sync_wq);
 }
 
+/* DEBUG ONLY, not for upstream: expose disconnected_hpd_event() to sim_replug without KUnit. */
+void dcp_sim_disconnected_hpd_event(struct apple_connector *con)
+{
+	disconnected_hpd_event(con);
+}
+
 /*
  * A T8132 dcpext's teardown call of DPTX port @port returned @ret. For a
  * timed-out call, also the endpoint's ring pointers (receive: firmware to
