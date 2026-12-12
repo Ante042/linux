@@ -213,6 +213,15 @@ struct apple_dcp_typec_port {
 	unsigned long hpd_up_at;
 	bool blink_spent;
 	bool blink_held;
+	/* sim_replug (debug only): the last DP state with HPD up, replayed by "plug". */
+	struct typec_altmode *sim_alt;
+	unsigned long sim_mode;
+	struct typec_displayport_data sim_dp;
+	bool sim_saved;
+	/* debug only: the last report dcp_debug_pd_report() logged */
+	bool dbg_pd_valid;
+	unsigned long dbg_pd_mode;
+	u32 dbg_pd_status;
 };
 
 static DEFINE_MUTEX(dcp_typec_fabric_lock);
@@ -2675,6 +2684,14 @@ static int dcp_typec_route_apply_locked(struct typec_mux_dev *mux,
 	if (READ_ONCE(route->dcp->ext_dead))
 		return 0;
 
+	if (dp_data && hpd) {
+		port->sim_alt = state->alt;
+		port->sim_mode = state->mode;
+		port->sim_dp = *dp_data;
+		port->sim_dp.status &= ~DP_STATUS_IRQ_HPD;
+		port->sim_saved = true;
+	}
+
 	if (state->mode == TYPEC_STATE_SAFE && port->safe_pending)
 		return 0;
 	/* The previous SAFE transition has not finished; retry. */
@@ -3040,6 +3057,37 @@ void dcp_typec_blink_drop(struct apple_dcp *dcp)
 	}
 }
 
+/*
+ * DEBUG ONLY, not for upstream: what the port controller reports, once per change of a
+ * port's mode and DP status (every route of the port gets the same report). sim_replug and
+ * the blink hold call dcp_typec_route_apply() directly and do not show here, so an "HPD 0"
+ * line with "dp 1" is the sink's own HPD low, as the port controller saw it.
+ */
+static void dcp_debug_pd_report(struct apple_dcp_typec_route *route,
+				struct typec_mux_state *state)
+{
+	struct apple_dcp_typec_port *port = route->port;
+	bool is_dp = dcp_typec_route_is_dp(state);
+	struct typec_displayport_data *dp = is_dp ? state->data : NULL;
+	u32 status = dp ? dp->status : 0;
+	unsigned long up;
+
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		if (port->dbg_pd_valid && port->dbg_pd_mode == state->mode &&
+		    port->dbg_pd_status == status)
+			return;
+		port->dbg_pd_valid = true;
+		port->dbg_pd_mode = state->mode;
+		port->dbg_pd_status = status;
+		up = port->hpd_up_at;
+	}
+	dev_info(route->dcp->dev,
+		 "debug: PD report: mode %lu dp %d HPD %d IRQ_HPD %d status %#x, %ld ms after the last HPD rise\n",
+		 state->mode, is_dp, !!(status & DP_STATUS_HPD_STATE),
+		 !!(status & DP_STATUS_IRQ_HPD), status,
+		 up ? (long)jiffies_to_msecs(jiffies - up) : -1L);
+}
+
 static int dcp_typec_route_set(struct typec_mux_dev *mux,
 			       struct typec_mux_state *state)
 {
@@ -3047,6 +3095,7 @@ static int dcp_typec_route_set(struct typec_mux_dev *mux,
 
 	if (dcp_t8142_ext(route->dcp) && state->mode != TYPEC_STATE_SAFE)
 		return 0;
+	dcp_debug_pd_report(route, state);
 	return dcp_typec_route_apply(mux, state);
 }
 
@@ -6765,6 +6814,10 @@ irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 		return dcp_desktop_dp2hdmi_hpd(dcp);
 
 	guard(mutex)(&dcp_typec_fabric_lock);
+	/* sim_replug debugging (not for upstream): what the HDMI HPD thread sees. */
+	dev_info(dcp->dev, "debug: HDMI HPD thread: level %d borrowed %d converter %d\n",
+		 gpiod_get_value_cansleep(dcp->hdmi_hpd),
+		 !!READ_ONCE(dcp->active_typec_route), dcp->hdmi_converter_on);
 	dcp_hdmi_update_locked(dcp);
 	/* The GPIO edge detector is off throughout an oneshot handler. */
 	if (dcp_hdmi_settle_enabled(dcp))
@@ -6885,6 +6938,87 @@ int dcp_typec_test_link(struct platform_device *pdev, bool enabled)
 	return enabled ? dcp_dptx_connect_oob(pdev, 0) :
 			 dcp_dptx_disconnect_oob(pdev, 0);
 }
+
+/*
+ * DEBUG ONLY, not for upstream: a cable pulled and plugged again, without hands, for
+ * unattended test rows. "unplug N" gives Type-C port N (in probe order, as listed by a
+ * read) the state the port controller sends when DP alt mode ends; "plug N" sends the
+ * last DP state with HPD up that port N reported again. Both go through every route of
+ * the port, as the port controller's notification does. The monitor itself stays on
+ * its cable and keeps its HPD.
+ */
+static int dcp_sim_replug_set(const char *val, const struct kernel_param *kp)
+{
+	struct typec_mux_dev *muxes[4];
+	struct apple_dcp_typec_port *port, *found = NULL;
+	struct apple_dcp_typec_route *route;
+	struct typec_displayport_data dp;
+	struct typec_mux_state state = { .mode = TYPEC_STATE_USB };
+	unsigned int idx, i = 0, n = 0;
+	char op[8];
+	int ret = 0;
+
+	if (sscanf(val, "%7s %u", op, &idx) != 2)
+		return -EINVAL;
+	if (strcmp(op, "plug") && strcmp(op, "unplug") && strcmp(op, "blink"))
+		return -EINVAL;
+
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		list_for_each_entry(port, &dcp_typec_ports, link)
+			if (i++ == idx)
+				found = port;
+		if (!found)
+			return -ENODEV;
+		if (strcmp(op, "unplug")) {
+			if (!found->sim_saved)
+				return -ENODATA;
+			dp = found->sim_dp;
+			state.alt = found->sim_alt;
+			state.mode = found->sim_mode;
+			state.data = &dp;
+		}
+		list_for_each_entry(route, &found->routes, port_link)
+			if (n < ARRAY_SIZE(muxes) && !IS_ERR_OR_NULL(route->typec_mux))
+				muxes[n++] = route->typec_mux;
+	}
+
+	pr_info("apple-dcp: sim_replug: %s port %u (%u routes)\n", op, idx, n);
+	if (!strcmp(op, "blink")) {
+		/* The sink's HPD low for 1.8 s, DP alt mode staying, then high again. */
+		dp.status &= ~DP_STATUS_HPD_STATE;
+		for (i = 0; i < n && !ret; i++)
+			ret = dcp_typec_route_apply(muxes[i], &state);
+		if (ret)
+			return ret;
+		msleep(1800);
+		dp.status |= DP_STATUS_HPD_STATE;
+	}
+	for (i = 0; i < n && !ret; i++)
+		ret = dcp_typec_route_apply(muxes[i], &state);
+	return ret;
+}
+
+static int dcp_sim_replug_get(char *buf, const struct kernel_param *kp)
+{
+	struct apple_dcp_typec_port *port;
+	unsigned int i = 0;
+	int len = 0;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	list_for_each_entry(port, &dcp_typec_ports, link)
+		len += sysfs_emit_at(buf, len, "%u %pOF owner=%s dp_saved=%d\n", i++,
+				     port->connector_np,
+				     port->owner ? dev_name(port->owner->dcp->dev) : "-",
+				     port->sim_saved);
+	return len;
+}
+
+static const struct kernel_param_ops dcp_sim_replug_ops = {
+	.set = dcp_sim_replug_set,
+	.get = dcp_sim_replug_get,
+};
+module_param_cb(sim_replug, &dcp_sim_replug_ops, NULL, 0600);
+MODULE_PARM_DESC(sim_replug, "DEBUG ONLY: \"unplug N\" / \"plug N\" simulates a Type-C display replug on port N");
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
 #include "dcp-fabric-topology-test.c"
