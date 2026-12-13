@@ -3812,11 +3812,13 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 	unsigned long flags;
 	u64 published = 0;
 	bool aborted = false;
+	bool quiet = timeout_ms & AFK_TIMEOUT_QUIET;
 	int ret, idx;
 	u16 tag;
 	struct apple_dcp_afkep *ep;
 	DECLARE_COMPLETION_ONSTACK(completion);
 
+	timeout_ms &= ~AFK_TIMEOUT_QUIET;
 	if (received)
 		*received = 0;
 	if (reply_len) {
@@ -4067,6 +4069,10 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 		if (dcp_is_ext26(ep->dcp))
 			WRITE_ONCE(ep->dcp->crashed, true);
 		spin_unlock_irqrestore(&service->lock, flags);
+		if (quiet) {
+			ret = -ETIMEDOUT;
+			goto err_put_service;
+		}
 		dev_warn(ep->dcp->dev,
 			 "AFK[ep:%02x]: %s (chan:%u) command type 0x%x tag 0x%04x timed out after %u ms\n",
 			 ep->endpoint, service->ops->name, service->channel,
@@ -4213,6 +4219,8 @@ int afk_service_call_timeout_len(struct apple_epic_service *service, u16 group,
 					   service->ep->inline_v2 ? sizeof(*call) + data_len :
 					   bfr_len, bfr, bfr_len, &retcode, timeout_ms,
 					   received ? &wire_received : NULL);
+	if (ret == -ETIMEDOUT && (timeout_ms & AFK_TIMEOUT_QUIET))
+		goto out;
 	if (ret) {
 		if (ret == -ENODEV)
 			dev_dbg(service->ep->dcp->dev,
