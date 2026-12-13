@@ -16,7 +16,9 @@
 #include <linux/dma-fence.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
+#include <linux/interrupt.h>
 #include <linux/iommu.h>
+#include <linux/irq.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/jiffies.h>
 #include <linux/kconfig.h>
@@ -10729,6 +10731,95 @@ VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27;
 
+/*
+ * DEBUG ONLY, not for upstream: sim_hdmi_hpd fakes an HDMI cable pull ("low")
+ * and the replug ("high") for tests without hands, with the display attached.
+ * "low" inverts the HPD GPIO's logical level, so every read of dcp->hdmi_hpd
+ * sees no display, then raises an HPD edge as the GPIO's interrupt does: the
+ * hard handler, and its IRQ thread if the hard handler asks for it. "high"
+ * undoes the inversion and raises the next edge the same way.
+ */
+static DEFINE_MUTEX(dcp_sim_hdmi_hpd_lock);
+static struct gpio_desc *dcp_sim_hdmi_hpd_desc;
+static int dcp_sim_hdmi_hpd_active_low;
+
+static bool dcp_sim_hdmi_hpd_low(struct gpio_desc *hpd)
+{
+	lockdep_assert_held(&dcp_sim_hdmi_hpd_lock);
+	return hpd == dcp_sim_hdmi_hpd_desc &&
+	       gpiod_is_active_low(hpd) != dcp_sim_hdmi_hpd_active_low;
+}
+
+static ssize_t sim_hdmi_hpd_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	struct gpio_desc *hpd = READ_ONCE(dcp->hdmi_hpd);
+	bool low = false;
+
+	if (!hpd)
+		return -ENODEV;
+	scoped_guard(mutex, &dcp_sim_hdmi_hpd_lock)
+		low = dcp_sim_hdmi_hpd_low(hpd);
+	return sysfs_emit(buf, "%s (reads %d)\n", low ? "low" : "gpio",
+			  gpiod_get_value_cansleep(hpd));
+}
+
+static ssize_t sim_hdmi_hpd_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	struct gpio_desc *hpd = READ_ONCE(dcp->hdmi_hpd);
+	int irq = READ_ONCE(dcp->hdmi_hpd_irq);
+	struct irq_data *data;
+	unsigned long flags;
+	irqreturn_t ret;
+	bool low;
+
+	if (sysfs_streq(buf, "low") || sysfs_streq(buf, "hdmi_low"))
+		low = true;
+	else if (sysfs_streq(buf, "high") || sysfs_streq(buf, "hdmi_high"))
+		low = false;
+	else
+		return -EINVAL;
+	if (!hpd || irq <= 0)
+		return -ENODEV;
+	/* A disabled HPD interrupt only latches an edge: not tested here. */
+	data = irq_get_irq_data(irq);
+	if (!data || irqd_irq_disabled(data))
+		return -EAGAIN;
+
+	guard(mutex)(&dcp_sim_hdmi_hpd_lock);
+	if (dcp_sim_hdmi_hpd_low(hpd) == low)
+		return count;
+	if (low) {
+		dcp_sim_hdmi_hpd_desc = hpd;
+		dcp_sim_hdmi_hpd_active_low = gpiod_is_active_low(hpd);
+	}
+	gpiod_toggle_active_low(hpd);
+	dev_info(dev, "sim_hdmi_hpd: HDMI HPD simulated %s (debug only)\n",
+		 low ? "low" : "high");
+
+	/* As the GPIO's edge interrupt: hard handler, then its thread. */
+	local_irq_save(flags);
+	ret = dcp_dp2hdmi_hpd_edge(irq, dcp);
+	local_irq_restore(flags);
+	if (ret == IRQ_WAKE_THREAD)
+		irq_wake_thread(irq, dcp);
+	return count;
+}
+static DEVICE_ATTR_RW(sim_hdmi_hpd);
+
+static struct attribute *dcp_sim_hdmi_hpd_attrs[] = {
+	&dev_attr_sim_hdmi_hpd.attr,
+	NULL,
+};
+
+static const struct attribute_group dcp_sim_hdmi_hpd_group = {
+	.attrs = dcp_sim_hdmi_hpd_attrs,
+};
+
 static int dcp_platform_probe_pipe(struct platform_device *pdev)
 {
 	const struct apple_dcp_hw_data *hw = of_device_get_match_data(&pdev->dev);
@@ -11330,6 +11421,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 					irq, ret);
 				return ret;
 			}
+			/* DEBUG ONLY: the probe goes on without the knob. */
+			if (devm_device_add_group(dev, &dcp_sim_hdmi_hpd_group))
+				dev_warn(dev, "sim_hdmi_hpd: no sysfs knob\n");
 		}
 
 		/*
