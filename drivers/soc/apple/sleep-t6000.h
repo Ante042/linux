@@ -1831,7 +1831,8 @@ skip_pll:
 	/* 12. Every interrupt line masked here, so the timer's is the last write */
 	t6000_aic_mask_all();
 	sleep_note(s, 0x7c);
-	t6000_wdt_arm(s, 150);
+	/* DEBUG ONLY: 130, not 150, so that a reset from here differs from the wake's arms */
+	t6000_wdt_arm(s, 130);
 }
 
 static void t6000_sleep_wake(struct apple_sleep *s)
@@ -1993,6 +1994,8 @@ static void t6000_sleep_wake(struct apple_sleep *s)
 
 	/* Every other PMGR domain that was on, back on */
 	t6000_domains_restore();
+	/* DEBUG ONLY: a watchdog reset after this point comes 160 s on, not 170 s */
+	t6000_wdt_arm(s, 160);
 
 	/* The PMP's address filter and reset vector, before its driver restarts it */
 	for (i = 0; t->pmp_dapf && i < t->pmp_dapf_n; i++) {
@@ -2036,6 +2039,8 @@ static void t6000_sleep_wake(struct apple_sleep *s)
 	apple_sleep_restore_pins();
 
 	sleep_note(s, 0x7d);
+	/* DEBUG ONLY: the T6000 wake is done; a reset from here to .wake comes 150 s on */
+	t6000_wdt_arm(s, 150);
 }
 
 /* One line for the steps of the entry that were left out or did not finish, if any */
