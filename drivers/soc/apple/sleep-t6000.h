@@ -22,7 +22,8 @@
  * The watchdog is WD1. Each step of the entry arms it again, with the time in seconds the
  * steps up to the next arm are given, and the wake arms it once more for the resume.
  */
-#define T6000_WDT_WAKE_SECS		170
+/* DEBUG ONLY: 177, not 170, so that each arm's reset comes at its own time */
+#define T6000_WDT_WAKE_SECS		177
 #define T6000_WDT_RESUME_SECS		90
 
 /* "wake": seven mask words (205 valid sources), then seven status words */
@@ -1393,7 +1394,8 @@ static void t6000_sleep_prepare_regs(struct apple_sleep *s)
 	u64 val;
 
 	/* A hang in the PMP's or the SMC's last steps or in the quiesce resets the SoC. */
-	t6000_wdt_arm(s, 100);
+	/* DEBUG ONLY: 70, not 100, so that a reset from here differs from the resume's arm */
+	t6000_wdt_arm(s, 70);
 	sleep_note(s, 0x70);
 
 	for (i = 0; i < ARRAY_SIZE(t6000_aon_commit_off); i++)
@@ -1814,7 +1816,8 @@ skip_pll:
 	t6000_nco_enable();
 
 	sleep_note(s, 0x7a);
-	t6000_wdt_arm(s, 125);
+	/* DEBUG ONLY: 60, not 125, so that a reset from here differs from step 12's arm */
+	t6000_wdt_arm(s, 60);
 
 	/* 10. Final PMGR, clock, fabric p-state and SIO state for the S2R sequencer */
 	t6000_commit_late_state(s);
@@ -1831,7 +1834,8 @@ skip_pll:
 	/* 12. Every interrupt line masked here, so the timer's is the last write */
 	t6000_aic_mask_all();
 	sleep_note(s, 0x7c);
-	t6000_wdt_arm(s, 150);
+	/* DEBUG ONLY: 130, not 150, so that a reset from here differs from the wake's arms */
+	t6000_wdt_arm(s, 130);
 }
 
 static void t6000_sleep_wake(struct apple_sleep *s)
@@ -1992,7 +1996,11 @@ static void t6000_sleep_wake(struct apple_sleep *s)
 	}
 
 	/* Every other PMGR domain that was on, back on */
+	/* DEBUG ONLY: a watchdog reset inside the restore comes 166 s on */
+	t6000_wdt_arm(s, 166);
 	t6000_domains_restore();
+	/* DEBUG ONLY: a watchdog reset after this point comes 154 s on */
+	t6000_wdt_arm(s, 154);
 
 	/* The PMP's address filter and reset vector, before its driver restarts it */
 	for (i = 0; t->pmp_dapf && i < t->pmp_dapf_n; i++) {
@@ -2036,6 +2044,8 @@ static void t6000_sleep_wake(struct apple_sleep *s)
 	apple_sleep_restore_pins();
 
 	sleep_note(s, 0x7d);
+	/* DEBUG ONLY: the T6000 wake is done; a reset from here to .wake comes 142 s on */
+	t6000_wdt_arm(s, 142);
 }
 
 /* One line for the steps of the entry that were left out or did not finish, if any */
