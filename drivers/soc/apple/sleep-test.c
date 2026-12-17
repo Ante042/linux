@@ -1209,6 +1209,56 @@ static void apple_sleep_test_external_dark_wake(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
 }
 
+/* A profile with port_wake_full: a port's wake with the lid closed stays a full one. */
+static void apple_sleep_test_port_wake_full(struct kunit *test)
+{
+	struct apple_sleep_test_ext_wake_saved *saved;
+	struct apple_sleep_soc *soc;
+	struct apple_sleep *s;
+
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	soc = kunit_kzalloc(test, sizeof(*soc), GFP_KERNEL);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	KUNIT_ASSERT_NOT_NULL(test, soc);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->dev = kunit_kzalloc(test, sizeof(*s->dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->dev);
+
+	saved->sleep = apple_sleep;
+	saved->smc_woke_alone = READ_ONCE(sleep_smc_woke_alone);
+	saved->lid_closed = READ_ONCE(sleep_lid_closed);
+	saved->radio_woke = READ_ONCE(sleep_radio_woke);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_ext_wake_restore,
+						  saved), 0);
+
+	soc->port_wake_full = true;
+	s->soc = soc;
+	s->smc_woke_alone = true;
+	apple_sleep = s;
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+
+	/* The lid closed and a port alone: a full wake, no IRQ held for a re-entry. */
+	apple_sleep_port_wake(true, 42);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pm_dark_wake_irq), 0U);
+
+	/* The lid closing during the sleep is still a dark wake. */
+	apple_sleep_lid_closed_wake(55);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pm_dark_wake_irq), 55U);
+
+	/* Without the flag, the same port wake is a dark one. */
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+	soc->port_wake_full = false;
+	apple_sleep_port_wake(true, 42);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pm_dark_wake_irq), 42U);
+}
+
 /*
  * A coprocessor explicitly disabled in a board DT (such as internal panel dcp
  * or laptop trackpad mtp on a desktop Mac) does not fail or warn as unbound,
@@ -1448,6 +1498,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
 	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
 	KUNIT_CASE(apple_sleep_test_external_dark_wake),
+	KUNIT_CASE(apple_sleep_test_port_wake_full),
 	KUNIT_CASE(apple_sleep_test_disabled_gate),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	{}

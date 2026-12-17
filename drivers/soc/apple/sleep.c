@@ -942,6 +942,12 @@ struct apple_sleep_soc {
 	bool commit_stops_cpus;
 	/* Deferred SMC notice runs before prepare_regs and the late coprocessor stops (PMP). */
 	bool smc_before_peers;
+	/*
+	 * A wake for a port alone with the lid closed is a full one, not a dark wake: no second
+	 * sleep inside the same suspend. User space then does with the closed lid what its lid
+	 * policy says.
+	 */
+	bool port_wake_full;
 };
 
 struct apple_sleep {
@@ -5049,7 +5055,7 @@ EXPORT_SYMBOL_GPL(apple_sleep_lid_closed_wake);
 
 /*
  * macOS leaves a wake for a charger or a cable alone a dark one. With the lid closed
- * nothing there is for the user: sleep again.
+ * nothing there is for the user: sleep again. A profile with port_wake_full wakes fully.
  */
 void apple_sleep_port_wake(bool lid_closed, unsigned int irq)
 {
@@ -5057,6 +5063,10 @@ void apple_sleep_port_wake(bool lid_closed, unsigned int irq)
 
 	if (!lid_closed || !apple_sleep_is_smc_woke_alone(s))
 		return;
+	if (s && s->soc->port_wake_full) {
+		dev_info(s->dev, "woken for a port with the lid closed: full wake\n");
+		return;
+	}
 	if (s)
 		dev_info(s->dev, "woken for a port with the lid closed: dark wake\n");
 	else
