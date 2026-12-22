@@ -3089,6 +3089,12 @@ static const struct apple_sleep_soc t6000_sleep_soc = {
 	.enclave_first = true,
 	.require_enclave = true,
 	.commit_stops_cpus = true,
+	/*
+	 * Cables plugged one after another with the lid closed wake the sleep again and again,
+	 * and the wake that ends a dark wake's second sleep can hang before .wake: a cable's
+	 * wake is a full one here.
+	 */
+	.port_wake_full = true,
 	.pmu_usid = 0xf,
 	.ndisp = 1,
 	/* MPIDR affinity 1 is the cluster: E, P0, P1; start bits 4 * cluster + core */
