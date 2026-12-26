@@ -138,6 +138,8 @@ cd321x_dp_event(const struct cd321x_dp_update *u, bool route_up)
  * status with HPD low, no IRQ_HPD, and the bit set by the port itself:
  * cd321x_dp_release_status(). What dp_status keeps of that low is
  * cd321x_dp_released_status(): the partner's own bits, never the port's.
+ * HPD that went low and back between two updates is replayed with the same
+ * low before the high: another display may be there now.
  */
 static inline u32 cd321x_dp_released_status(u32 status)
 {

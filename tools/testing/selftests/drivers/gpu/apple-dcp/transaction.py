@@ -852,6 +852,7 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
     check('provider-unregister-drain', unregister(ROOT), flags=('-pthread',))
     check('park-before-host-role-exit', clock_order(ROOT))
     check('typec-release-marker', release_marker(ROOT))
+    check('typec-replay-marker', replay_marker(ROOT))
     return tests
 
 
@@ -1185,6 +1186,182 @@ int main(void)
  init(&c, partner | DP_STATUS_HPD_STATE); c.tps.dev = "apple,cd321x";
  assert(!cd321x_dp_release_first(&c, &held) && !mux_calls);
  puts("PASS a failed or needless release changes nothing");
+ return 0;
+}
+'''
+
+
+def replay_marker(root):
+    """Production cd321x_dp_sid_replay() and cd321x_typec_update_mode(): the low sent on purpose.
+
+    HPD that went low and back between two updates is sent as HPD low, then
+    high, so that the display is released and read anew. The display route's
+    own dcp_typec_blink_holds() must not take that low for a sink's HPD blink,
+    at any time after the rise; the low of a real unplug it may hold.
+    """
+    core = (root / 'drivers/usb/typec/tipd/apple.c').read_text()
+    dp = (root / 'drivers/usb/typec/tipd/cd321x-dp.h').read_text()
+    pm = (root / 'drivers/usb/typec/tipd/cd321x-pm.h').read_text()
+    tps = (root / 'drivers/usb/typec/tipd/tps6598x.h').read_text()
+    typec_dp = (root / 'include/linux/usb/typec_dp.h').read_text()
+    relink = (root / 'drivers/gpu/drm/apple/dcp-relink.h').read_text()
+    defines = '\n'.join(re.findall(r'^#define DP_STATUS_\w+\s+BIT\(\d+\)', typec_dp, re.M) +
+                        re.findall(r'^#define (?:TPS|CD321X)_DATA_STATUS_(?!DP_SPEC_PIN)\w+\s+BIT\(\d+\)', tps, re.M) +
+                        re.findall(r'^#define DCP_TYPEC_BLINK_WINDOW_MS.*$', relink, re.M))
+    production = '\n'.join(
+        [block(dp, 'static inline u32 cd321x_dp_released_status('),
+         block(dp, 'static inline u32 cd321x_dp_release_status('),
+         block(pm, 'static inline bool cd321x_display_taken('),
+         block(pm, 'enum cd321x_dp_send {') + ';',
+         block(pm, 'static inline enum cd321x_dp_send cd321x_dp_send('),
+         block(relink, 'static inline bool dcp_typec_blink_holds(')] +
+        [block(core, 'static bool ' + n + '(') for n in ('cd321x_uses_dp_sid', 'cd321x_mux_held')] +
+        [block(core, 'static int cd321x_mux_set('),
+         block(core, 'static bool cd321x_dp_hpd('),
+         block(core, 'static int cd321x_typec_update_mode('),
+         block(core, 'static int cd321x_dp_sid_replay(')])
+    return r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint16_t u16;
+typedef uint32_t u32;
+#define BIT(n) (1U << (n))
+''' + defines + r'''
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#define le32_to_cpu(v) (v)
+#define cpu_to_le32(v) (v)
+#define le16_to_cpu(v) (v)
+#define msecs_to_jiffies(ms) ((unsigned long)(ms))
+#define time_before(a, b) ((long)((a) - (b)) < 0)
+#define IS_REACHABLE(x) 0
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
+#define dev_err(...) ((void)0)
+#define dev_dbg(...) ((void)0)
+#define dev_info(d, ...) ((void)(d))
+/* Only DP alt mode is entered here: the other modes just have to build. */
+enum { TYPEC_STATE_SAFE, TYPEC_STATE_USB, TYPEC_DP_STATE_A, TYPEC_DP_STATE_B, TYPEC_DP_STATE_C,
+       TYPEC_DP_STATE_D, TYPEC_DP_STATE_E, TYPEC_DP_STATE_F, TYPEC_MODE_USB4, TYPEC_TBT_MODE };
+enum { TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_A, TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_B,
+       TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_C, TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_D,
+       TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_E, TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_F };
+#define TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT(s) ((void)(s), TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_C)
+enum { TYPEC_THUNDERBOLT_SWITCH_OFF, TYPEC_THUNDERBOLT_SWITCH_TBT, TYPEC_THUNDERBOLT_SWITCH_USB4 };
+enum { TYPEC_ORIENTATION_NORMAL, TYPEC_ORIENTATION_REVERSE };
+#define TPS_STATUS_TO_UPSIDE_DOWN(s) ((s) & 1)
+#define TPS_DATA_STATUS_TBT_CABLE_SPEED(s) (0 * (s))
+#define TPS_DATA_STATUS_TBT_CABLE_GEN(s) (0 * (s))
+#define TBT_MODE 1U
+#define TBT_SET_CABLE_SPEED(s) (s)
+#define TBT_SET_CABLE_ROUNDED(s) (s)
+#define TBT_CABLE_OPTICAL 0U
+#define TBT_CABLE_LINK_TRAINING 0U
+#define TBT_CABLE_ACTIVE_PASSIVE 0U
+struct enter_usb_data { u32 eudo; bool active_link_training; };
+struct typec_thunderbolt_data { u32 device_mode, cable_mode, enter_vdo; };
+struct typec_thunderbolt_switch_data {
+ int state, orientation; struct enter_usb_data usb4; struct typec_thunderbolt_data tbt;
+};
+struct typec_mux_state { void *alt, *data; unsigned long mode; };
+struct typec_displayport_data { u32 status, conf; };
+struct device { const char *compatible; };
+struct tps6598x { struct device *dev; bool no_hpd_synthesis; };
+struct cd321x_status {
+ u32 status, data_status, data_status_changed;
+ struct { u32 status_rx, configure; } dp_sid_status;
+ struct { u32 eudo; } usb4_status;
+ struct { u16 device_mode, enter_vdo; } intel_vid_status;
+ bool dp_sid_event, dp_sid_hpd_low, dp_sid_irq;
+};
+struct cd321x {
+ struct tps6598x tps; bool state_valid, dp_sid_valid; struct typec_mux_state state;
+ void *port_altmode_dp, *port_altmode_tbt, *connector_fwnode, *mux, *tbt_switch; u32 dp_status, dp_conf;
+};
+#define device_is_compatible(dev, name) (!strcmp((dev)->compatible, (name)))
+#define device_property_read_bool(dev, name) ((void)(dev), (void)(name), false)
+static bool typec_mux_timeout_transient(void *m) { (void)m; return false; }
+static int typec_thunderbolt_switch_set(void *s, struct typec_thunderbolt_switch_data *d) { (void)s; (void)d; return 0; }
+static struct { u32 status, conf; unsigned long mode; } sent[8];
+static int nr_sent, fail_at;
+static int typec_mux_set(void *m, struct typec_mux_state *s)
+{
+ const struct typec_displayport_data *d = s->data;
+ (void)m; assert(d && nr_sent < 8);
+ sent[nr_sent].status = d->status; sent[nr_sent].conf = d->conf; sent[nr_sent].mode = s->mode;
+ return ++nr_sent == fail_at ? -EIO : 0;
+}
+static void cd321x_mux_failed(struct cd321x *c, const char *what, int ret, bool held)
+{ (void)c; (void)what; (void)ret; (void)held; }
+''' + production + r'''
+static struct device dev;
+static int dp_alt;
+static const u32 up = TPS_DATA_STATUS_DATA_CONNECTION | TPS_DATA_STATUS_DP_CONNECTION | CD321X_DATA_STATUS_HPD_LEVEL;
+static const u32 partner = DP_STATUS_ENABLED | DP_STATUS_PREFER_MULTI_FUNC;
+/* A display is up on the port since jiffy 1000. */
+static void init(struct cd321x *c, struct cd321x_status *st, const char *compatible, u32 rx)
+{
+ memset(c, 0, sizeof(*c)); memset(st, 0, sizeof(*st));
+ dev.compatible = compatible; c->tps.dev = &dev;
+ c->dp_sid_valid = !strcmp(compatible, "apple,sn201202x");
+ c->state_valid = true; c->state.alt = c->port_altmode_dp = &dp_alt; c->state.mode = TYPEC_DP_STATE_C;
+ c->dp_status = partner | DP_STATUS_HPD_STATE; c->dp_conf = st->dp_sid_status.configure = 0x405;
+ st->data_status = up; st->dp_sid_status.status_rx = rx;
+ nr_sent = fail_at = 0;
+}
+/* Would the display route hold the @i-th status, 100 ms after the rise? */
+static bool route_holds(int i)
+{
+ assert(!(sent[i].status & (DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD)));
+ assert(sent[i].conf == 0x405 && sent[i].mode == TYPEC_DP_STATE_C);
+ return dcp_typec_blink_holds(1000, false, false, sent[i].status & DP_STATUS_EXIT_DP_MODE, 1100);
+}
+int main(void)
+{
+ struct cd321x c; struct cd321x_status st;
+ bool busy, held;
+
+ (void)cd321x_dp_release_status;
+
+ /* SN201202x: the partner reported its display gone and back since the last update. */
+ for (int irq = 0; irq < 2; irq++) {
+  const u32 rx = partner | DP_STATUS_HPD_STATE | (irq ? DP_STATUS_IRQ_HPD : 0);
+
+  init(&c, &st, "apple,sn201202x", rx); st.dp_sid_event = st.dp_sid_hpd_low = true;
+  assert(!cd321x_dp_sid_replay(&c, &st, &busy, &held) && nr_sent == 1);
+  fprintf(stderr, "replayed low: status=%#x held=%d\n", sent[0].status, route_holds(0));
+  assert(!route_holds(0));
+  /* dp_status keeps the partner's own bits, and the update that follows sends the high. */
+  assert(!(c.dp_status & (DP_STATUS_HPD_STATE | DP_STATUS_EXIT_DP_MODE)) && (c.dp_status & partner) == partner);
+  assert(!cd321x_typec_update_mode(&c.tps, &st, &busy, &held) && nr_sent == 2);
+  assert(sent[1].status == rx && c.dp_status == rx);
+ }
+ puts("PASS the replayed HPD low of a display gone and back is never held as a blink");
+
+ /* CD321x: HPD dropped and rose again within the debounce. */
+ init(&c, &st, "apple,cd321x", partner); st.data_status_changed = CD321X_DATA_STATUS_HPD_LEVEL;
+ assert(!cd321x_typec_update_mode(&c.tps, &st, &busy, &held) && nr_sent == 2);
+ fprintf(stderr, "edge low: status=%#x held=%d\n", sent[0].status, route_holds(0));
+ assert(!route_holds(0));
+ assert(sent[1].status == (partner | DP_STATUS_HPD_STATE) && c.dp_status == sent[1].status);
+ /* The high fails: dp_status is the low without the port's own bit. */
+ init(&c, &st, "apple,cd321x", partner); st.data_status_changed = CD321X_DATA_STATUS_HPD_LEVEL; fail_at = 2;
+ assert(cd321x_typec_update_mode(&c.tps, &st, &busy, &held) == -EIO && c.dp_status == partner);
+ puts("PASS the HPD low of a pulse within the debounce is never held as a blink");
+
+ /* A sink that takes HPD low and leaves it low until the next update may blink. */
+ init(&c, &st, "apple,cd321x", partner); st.data_status &= ~CD321X_DATA_STATUS_HPD_LEVEL;
+ st.data_status_changed = CD321X_DATA_STATUS_HPD_LEVEL;
+ assert(!cd321x_typec_update_mode(&c.tps, &st, &busy, &held) && nr_sent == 1 && route_holds(0));
+ /* An IRQ_HPD replay sends no low at all. */
+ init(&c, &st, "apple,sn201202x", partner | DP_STATUS_HPD_STATE | DP_STATUS_IRQ_HPD);
+ st.dp_sid_event = st.dp_sid_irq = true; c.dp_status |= DP_STATUS_IRQ_HPD;
+ assert(!cd321x_dp_sid_replay(&c, &st, &busy, &held) && nr_sent == 1);
+ assert(sent[0].status == (partner | DP_STATUS_HPD_STATE) && c.dp_status == sent[0].status);
+ puts("PASS a sink's own HPD low can still be held, and an IRQ_HPD replay is unchanged");
  return 0;
 }
 '''
