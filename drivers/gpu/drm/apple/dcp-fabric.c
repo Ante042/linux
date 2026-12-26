@@ -667,6 +667,7 @@ int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 		cancel_delayed_work(&dcp->typec_blink_wq);
 		route->port->blink_held = false;
 	}
+	route->port->blink_irq = false;
 	route->port->blink_retries = 0;
 
 	WRITE_ONCE(dcp->peer_starved, false);

@@ -139,17 +139,19 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     #define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
     #endif
     /* A connected sink's IRQ_HPD goes to the firmware's DPTX port; these scenarios only count it. */
-    static int sink_irqs;
-    static int __attribute__((unused)) dcp_dptx_sink_irq(struct apple_dcp *d) { (void)d;sink_irqs++;return 0; }
+    static int sink_irqs, sink_irq_error;
+    static int __attribute__((unused)) dcp_dptx_sink_irq(struct apple_dcp *d) { (void)d;sink_irqs++;return sink_irq_error; }
     static bool __attribute__((unused)) iomfb_v14_7_external_failed(struct apple_dcp *d) { (void)d;assert(!"T6030 external state");return false; }
     static void __attribute__((unused)) iomfb_m4_ext_idle_release(struct apple_dcp *d) { (void)d; }
     /* fw_compat is UNKNOWN here: never H17P, 14.7 or 26.6. */
     #ifndef DCP_FIRMWARE_H17P
     #define DCP_FIRMWARE_H17P 5
     #endif
-    /* No route here is a tunnel, and no IRQ_HPD arrives for a disconnected sink. */
+    /* No route here is a tunnel. An IRQ_HPD arrives for a disconnected sink only where a scenario allows it. */
+    static int __attribute__((unused)) recover_irqs;
+    static bool __attribute__((unused)) recover_allowed;
     static int __attribute__((unused)) dcp_route_clock_rate(struct apple_dcp_typec_route *r,void *phy,unsigned dpin,u8 rate) { (void)r;(void)phy;(void)dpin;(void)rate;assert(!"tunnel pixel clock");return -EINVAL; }
-    static int __attribute__((unused)) dcp_dptx_recover_irq(struct apple_dcp *d) { (void)d;assert(!"IRQ_HPD recovery");return -EINVAL; }
+    static int __attribute__((unused)) dcp_dptx_recover_irq(struct apple_dcp *d) { (void)d;assert(recover_allowed&&"IRQ_HPD recovery");recover_irqs++;return sink_irq_error; }
     static int __attribute__((unused)) of_property_read_string(void *np,const char *name,const char **out) { (void)np;(void)name;(void)out;return -EINVAL; }
     static void __attribute__((unused)) dcp_bind_connector(struct apple_dcp *d,struct apple_connector *c) { WRITE_ONCE(d->connector,c); }
     '''+''.join(apple_function(ROOT,name) for name in ('apple_connector_invalidate_edid','apple_connector_set_pipeline','dcp_modes_end_typec','dcp_typec_port_busy','dcp_tb_events_retire'))
@@ -159,7 +161,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         # owner's typec_blink_wq; deactivation and HPD back both cancel it.
         relink=(ROOT/'drivers/gpu/drm/apple/dcp-relink.h').read_text()
         actual=actual.replace('struct apple_dcp { int external_lock,external_error;','struct apple_dcp { int external_lock,external_error;\n     struct delayed_work typec_blink_wq;',1)
-        actual=actual.replace('struct apple_dcp_typec_port { int link,routes; bool typec_yielded;','struct apple_dcp_typec_port { int link,routes; bool typec_yielded; unsigned long hpd_up_at; bool blink_spent,blink_held; unsigned int blink_retries;',1)
+        actual=actual.replace('struct apple_dcp_typec_port { int link,routes; bool typec_yielded;','struct apple_dcp_typec_port { int link,routes; bool typec_yielded; unsigned long hpd_up_at; bool blink_spent,blink_held,blink_irq; unsigned int blink_retries;',1)
         actual=actual.replace('struct apple_dcp {','struct delayed_work { bool pending; };\nstruct apple_dcp {',1)
         extra+='''
     static unsigned long jiffies=100;
@@ -426,9 +428,51 @@ static void blink_work_now(void)
        else assert(stops==before&&sink_irqs==irqs+1&&connect_calls==conns);
       }
       puts("PASS HPD back on another pin assignment or configuration is an unplug and a new connect, not an IRQ_HPD");
+      /*
+       * (b2) HPD back, and the firmware refuses the request: the port controller
+       * sets the same state again, with no DP_STATUS_IRQ_HPD in it, and the
+       * request is sent again until one succeeds, then never more. For a
+       * connected sink and for one the firmware disconnected.
+       */
+      blink_dp.mode=TYPEC_DP_STATE_A+2;blink_data.conf=0x0405;
+      recover_allowed=true;
+      for(int gone=0;gone<2;gone++) {
+       blink_rise(47000+1000*gone);blink_hold();count=0;events[0]=0;
+       connector.connected=!gone;
+       before=stops;irqs=sink_irqs+recover_irqs;conns=connect_calls;
+       int recovers=recover_irqs;
+       sink_irq_error=-EIO;blink_data.status=DP_STATUS_HPD_STATE;
+       ret=typec_mux_set(&mux,&blink_dp);
+       assert(ret==-EIO&&port.hpd&&!port.blink_held&&!port.applied_valid&&sink_irqs+recover_irqs==irqs+1);
+       ret=typec_mux_set(&mux,&blink_dp);
+       fprintf(stderr,"refused request, state set again: ret=%d requests=%d\n",ret,sink_irqs+recover_irqs-irqs);
+       assert(ret==-EIO&&sink_irqs+recover_irqs==irqs+2);
+       sink_irq_error=0;
+       ret=typec_mux_set(&mux,&blink_dp);
+       assert(ret==0&&port.hpd&&port.applied_valid&&sink_irqs+recover_irqs==irqs+3);
+       assert(recover_irqs==recovers+(gone?3:0));
+       blink_data.status=DP_STATUS_HPD_STATE|1U<<3; /* DP_STATUS_ENABLED: a change that asks for nothing */
+       ret=typec_mux_set(&mux,&blink_dp);
+       assert(ret==0&&sink_irqs+recover_irqs==irqs+3&&stops==before&&connect_calls==conns);
+       connector.connected=true;
+      }
+      /* An unplug ends an owed request: the next sink is connected, not asked. */
+      blink_rise(49000);blink_hold();count=0;events[0]=0;
+      sink_irq_error=-EIO;blink_data.status=DP_STATUS_HPD_STATE;
+      assert(typec_mux_set(&mux,&blink_dp)==-EIO);
+      sink_irq_error=0;before=stops;blink_data.status=0;
+      assert(typec_mux_set(&mux,&blink_dp)==0&&!port.hpd&&!port.blink_held&&stops==before+1);
+      irqs=sink_irqs+recover_irqs;conns=connect_calls;
+      display.typec_connector=&connector;
+      blink_data.status=DP_STATUS_HPD_STATE;jiffies+=100;
+      assert(typec_mux_set(&mux,&blink_dp)==0&&port.hpd&&connect_calls==conns+1);
+      blink_data.status=DP_STATUS_HPD_STATE|1U<<3;
+      assert(typec_mux_set(&mux,&blink_dp)==0&&sink_irqs+recover_irqs==irqs);
+      recover_allowed=false;
+      puts("PASS a refused request after HPD back is sent again until it succeeds, and ends with an unplug");
       /* The port leaving DP alt mode: the held display goes at prepare, before the PHY moves. */
       blink_dp.mode=TYPEC_DP_STATE_A+2;blink_data.conf=0x0405;
-      blink_rise(50000);blink_hold();before=stops;count=0;events[0]=0;
+      blink_rise(56000);blink_hold();before=stops;count=0;events[0]=0;
       ret=typec_mux_set(&mux,&usb);
       assert(ret==0&&!port.blink_held&&!display.typec_blink_wq.pending&&!port.hpd&&stops==before+1);
       assert(strchr(events,'Q')&&strchr(events,'L')&&strchr(events,'Q')<strchr(events,'L'));
@@ -604,6 +648,7 @@ static void blink_work_now(void)
     #define READ_ONCE(x) (x)
     #define dev_dbg(...) ((void)0)
     #define dev_info(...) ((void)0)
+    #define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
     struct device { int unused; };
     struct platform_device { struct device dev; struct apple_dcp *dcp; };
     struct apple_epic_service { int id; };
@@ -714,7 +759,7 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
     struct platform_device { struct device dev; };
     struct apple_dcp { struct device *dev; struct apple_crtc *crtc; void *typec_connector; bool typec_cable_connected; };
     struct apple_dcp_typec_route { struct list_head port_link; struct apple_dcp *dcp; void *xbar; struct dcp_fabric_route core; bool selected; };
-    struct apple_dcp_typec_port { struct list_head link, routes; struct apple_dcp_typec_route *owner; void *connector_np; bool dp_wanted, dp_hpd, hpd, typec_yielded, busy_noted; unsigned int blink_retries; };
+    struct apple_dcp_typec_port { struct list_head link, routes; struct apple_dcp_typec_route *owner; void *connector_np; bool dp_wanted, dp_hpd, hpd, typec_yielded, busy_noted, blink_irq; unsigned int blink_retries; };
     static struct list_head dcp_typec_ports = LIST_HEAD_INIT(dcp_typec_ports);
     static int dcp_typec_fabric_lock;
     static struct platform_device *to_platform_device(struct device *d) { return container_of(d, struct platform_device, dev); }

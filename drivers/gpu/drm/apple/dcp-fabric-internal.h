@@ -97,12 +97,14 @@ struct apple_dcp_typec_port {
 	/*
 	 * A direct DP-alt sink's HPD blink, see dcp_typec_blink_holds(): when HPD went
 	 * high, whether that rise had its hold, whether an HPD low is held now (the
-	 * owner's typec_blink_wq ends it), and transient unplug retries after the hold
-	 * expired.
+	 * owner's typec_blink_wq ends it), whether HPD came back within the hold and the
+	 * sink request (IRQ_HPD) for it has not succeeded yet, and transient unplug
+	 * retries after the hold expired.
 	 */
 	unsigned long hpd_up_at;
 	bool blink_spent;
 	bool blink_held;
+	bool blink_irq;
 	unsigned int blink_retries;
 };
 

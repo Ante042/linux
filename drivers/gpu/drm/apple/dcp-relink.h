@@ -253,8 +253,8 @@ static inline void dcp_relink_enable(struct dcp_relink_state *s, bool enable)
 
 /*
  * A Type-C sink's HPD blink: with a VG278 on a Chrontel CH7213 USB-C-to-DP
- * cable the connector goes down about 1.5 s after it came up and up again
- * about 1.9 s later, expected (not yet measured on the port controller) to
+ * cable the connector goes down about 1.8 s after it came up and up again
+ * about 1.5 s later, expected (not yet measured on the port controller) to
  * be either the sink or the DP-to-HDMI/DP converter taking HPD low and
  * asserting it again. Reported as it comes, that is a whole unplug and plug:
  * the desktop sees the output go and come back. An HPD low within

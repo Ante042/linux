@@ -303,6 +303,7 @@ void dcp_typec_port_attach(struct apple_dcp_typec_port *port)
 {
 	struct apple_dcp *dcp = port->owner->dcp;
 
+	port->blink_irq = false;
 	port->blink_retries = 0;
 	port->hpd = port->dp_hpd;
 	if (!port->hpd)
@@ -718,7 +719,8 @@ static int dcp_typec_route_apply_locked(struct typec_mux_dev *mux,
 static struct typec_altmode dcp_typec_held_dp_alt = { .svid = USB_TYPEC_DP_SID };
 
 /*
- * Drop @port's hold of an HPD low without applying it. typec_blink_wq is
+ * Drop @port's hold of an HPD low without applying it, and a sink request
+ * still owed after one: the display goes. typec_blink_wq is
  * cancelled, not waited for: it takes dcp_typec_fabric_lock, and finds no
  * hold if it runs already.
  */
@@ -728,6 +730,7 @@ static void dcp_typec_blink_cancel(struct apple_dcp_typec_port *port)
 	if (port->blink_held && port->owner)
 		cancel_delayed_work(&port->owner->dcp->typec_blink_wq);
 	port->blink_held = false;
+	port->blink_irq = false;
 	port->blink_retries = 0;
 }
 
@@ -1069,7 +1072,7 @@ static int dcp_typec_route_apply_locked(struct typec_mux_dev *mux,
 	u32 dp_status = dp_data ? dp_data->status : 0;
 	u32 dp_conf = dp_data ? dp_data->conf : 0;
 	bool hpd = dp_data && (dp_data->status & DP_STATUS_HPD_STATE);
-	bool prev_valid, was_counted, blink_back = false;
+	bool prev_valid, was_counted;
 	unsigned long prev_mode;
 	u32 prev_conf;
 	bool finished = false;
@@ -1172,7 +1175,7 @@ static int dcp_typec_route_apply_locked(struct typec_mux_dev *mux,
 			cancel_delayed_work(&dcp->typec_blink_wq);
 			port->blink_held = false;
 			port->blink_retries = 0;
-			blink_back = true;
+			port->blink_irq = true;
 			dev_info(dcp->dev, "Type-C sink HPD back within the hold: serviced as an IRQ_HPD\n");
 		}
 	}
@@ -1398,6 +1401,7 @@ static int dcp_typec_route_apply_locked(struct typec_mux_dev *mux,
 		WRITE_ONCE(dcp->typec_cable_connected, true);
 		port->hpd_up_at = jiffies ?: 1;
 		port->blink_spent = false;
+		port->blink_irq = false;
 		port->blink_retries = 0;
 		if (dcp->typec_connector) {
 			ret = dcp_dptx_connect_oob(to_platform_device(dcp->dev), 0);
@@ -1411,7 +1415,7 @@ static int dcp_typec_route_apply_locked(struct typec_mux_dev *mux,
 			 */
 			dcp_queue_typec_reconnect(dcp, 0);
 		}
-	} else if (hpd && (blink_back || (dp_data->status & DP_STATUS_IRQ_HPD))) {
+	} else if (hpd && (port->blink_irq || (dp_data->status & DP_STATUS_IRQ_HPD))) {
 		struct apple_dcp *dcp = port->owner->dcp;
 
 		/*
@@ -1420,6 +1424,10 @@ static int dcp_typec_route_apply_locked(struct typec_mux_dev *mux,
 		 * applies the active mode again. A running relink connects the
 		 * sink anew; see dcp_typec_sink_relink(). A sink the firmware
 		 * disconnected is recovered (dcp_dptx_recover_irq()).
+		 *
+		 * HPD back within a hold comes without DP_STATUS_IRQ_HPD, so a
+		 * request that failed stays owed in blink_irq: the port
+		 * controller sets the same state again, and it is sent again.
 		 */
 		if (dcp->typec_connector && dcp->fw_compat == DCP_FIRMWARE_H17P)
 			dcp_retrain_oob(dcp->typec_connector);
@@ -1430,6 +1438,7 @@ static int dcp_typec_route_apply_locked(struct typec_mux_dev *mux,
 			      dcp_dptx_sink_irq(dcp) : dcp_dptx_recover_irq(dcp);
 		if (ret)
 			return ret;
+		port->blink_irq = false;
 	}
 	port->hpd = hpd;
 	port->applied_valid = true;

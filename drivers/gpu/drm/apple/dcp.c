@@ -4089,6 +4089,8 @@ static const struct dcp_fabric_sink_irq_ops dcp_sink_irq_ops = {
  */
 int dcp_dptx_sink_irq(struct apple_dcp *dcp)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_dptx_sink_irq, dcp);
+
 	/* With no link up, the next connect reads the display anyway. */
 	if (!READ_ONCE(dcp->dptxport[0].service) ||
 	    !dptx_service_available(&dcp->dptxport[0]) ||
