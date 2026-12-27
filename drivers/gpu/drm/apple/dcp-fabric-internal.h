@@ -231,6 +231,7 @@ void dcp_hybrid_work(struct work_struct *work);
 int dcp_hdmi_set_hpd_raw(struct apple_epic_service *service, bool hpd);
 void dcp_hdmi_hpd_notify(struct apple_dcp *dcp, bool hpd);
 void dcp_hdmi_observed(void *ctx, bool high, bool debounced);
+void dcp_typec_hdmi_reclaim_work(struct work_struct *work);
 bool dcp_hdmi_connect_fixed(void *ctx);
 void dcp_hdmi_update_locked(struct apple_dcp *dcp, bool from_irq);
 
