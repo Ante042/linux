@@ -183,7 +183,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
             extra+=block(relink,'static inline bool dcp_typec_blink_back(')+'\n'
             if 'dcp_typec_blink_retry(' in dcp and 'static inline bool dcp_typec_blink_retry(' in relink:
                 extra+=block(relink,'static inline bool dcp_typec_blink_retry(')+'\n'
-            helpers=dcp[dcp.index('static struct typec_altmode dcp_typec_held_dp_alt'):dcp.index('static int dcp_typec_route_prepare(')]
+            helpers=dcp[dcp.index('static struct typec_altmode dcp_typec_held_dp_alt'):dcp.index('\nint dcp_typec_route_prepare(')]
             stubs=actual[actual.index('static void __attribute__((unused)) dcp_typec_blink_cancel('):]
             stubs=stubs[:stubs.index('\n',stubs.index('dcp_typec_blink_release_locked('))+1]
             actual=actual.replace(stubs,'static bool dcp_typec_route_is_dp(const struct typec_mux_state *state);\n'
@@ -205,7 +205,8 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
             at=actual.index('static int phy_set(')
             actual=actual[:at]+actual[at:].replace("event('L');phy_calls++;","event('L');phy_calls++;if(phy_hook)phy_hook();",1)
     pos=actual.index('static int dcp_typec_route_deactivate(')
-    if 'dcp_fabric_hdmi_converter_idle(' in block(dcp,dcp.rindex('static int dcp_typec_route_deactivate(')):
+    deactivate_body=block(dcp,'static int dcp_typec_route_deactivate(')
+    if 'dcp_fabric_hdmi_converter_idle(' in deactivate_body:
         # No pipeline in these scenarios has an HDMI converter to power down.
         extra+='    static void dcp_fabric_hdmi_converter_idle(struct apple_dcp *d) { (void)d; }\n'
     actual=actual[:pos]+extra+actual[pos:]
@@ -217,7 +218,8 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         'static bool dcp_typec_safe_held(struct apple_dcp *dcp)\n{', 'bool dcp_typec_dual_stream(void)\n{',
         'bool dcp_typec_ordered_dual_stream(void)\n{',
         'static bool dcp_hdmi_settle_enabled(struct apple_dcp *dcp)\n{',
-        'static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp)\n{') if marker in dcp)
+        'static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp)\n{')
+        if marker in dcp or (marker.startswith('static ') and '\n' + marker[len('static '):] in dcp))
     # Route-follow: the fixed output, or a failed T6030 external processor, keeps the route busy.
     available+=apple_function(ROOT,'dcp_typec_route_busy')
     # Hybrid-first policy: the real helper over the module parameter's and the
@@ -233,7 +235,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static int dcp_ordered_dual_stream_routes, dcp_pinned_dual_stream_routes;
     '''+available
     actual=actual.replace(block(actual,'static bool dcp_typec_route_available('), 'static bool dcp_typec_route_fixed_output_busy(struct apple_dcp_typec_route *r) { (void)r;return false; }\n'+available+block(dcp,'static bool dcp_typec_route_available('),1)
-    actual=actual.replace(block(actual,'static int dcp_typec_route_deactivate('),block(dcp,dcp.rindex('static int dcp_typec_route_deactivate(')),1)
+    actual=actual.replace(block(actual,'static int dcp_typec_route_deactivate('),deactivate_body,1)
     pos=actual.index('static struct typec_mux_dev phy_provider')
     # route_set asks whether a tunnel holds any of the port's slots: the real helper.
     tunneled='#ifndef ARRAY_SIZE\n#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))\n#endif\n'+apple_function(ROOT,'dcp_typec_port_tunneled')
