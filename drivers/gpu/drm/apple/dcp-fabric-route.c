@@ -298,6 +298,26 @@ static void dcp_typec_plan(struct drm_device *drm,
 	}
 }
 
+/*
+ * @port got a route while an HPD low held on its last one was not applied yet. HPD is
+ * replayed high, and the port controller does not report the same low again: hold it on
+ * this route, so that HPD coming back is still a blink, and a sink that is gone still
+ * gives up the pipeline.
+ */
+static void dcp_typec_blink_resume(struct apple_dcp_typec_port *port)
+{
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (!port->blink_moved)
+		return;
+	port->blink_moved = false;
+	port->blink_held = queue_delayed_work(system_freezable_wq,
+					      &port->owner->dcp->typec_blink_wq,
+					      msecs_to_jiffies(DCP_TYPEC_BLINK_HOLD_MS));
+	/* The work is disabled (a suspend, a stop): as in dcp_typec_blink_drop(). */
+	if (!port->blink_held)
+		port->applied_valid = false;
+}
+
 /* Replay HPD to the pipeline a direct DP-alt port has just been given. */
 void dcp_typec_port_attach(struct apple_dcp_typec_port *port)
 {
@@ -312,6 +332,7 @@ void dcp_typec_port_attach(struct apple_dcp_typec_port *port)
 	WRITE_ONCE(dcp->typec_cable_connected, true);
 	if (dcp->typec_connector)
 		dcp_dptx_connect_oob(to_platform_device(dcp->dev), 0);
+	dcp_typec_blink_resume(port);
 }
 
 /*
@@ -1160,6 +1181,8 @@ static int dcp_typec_route_apply_locked(struct typec_mux_dev *mux,
 	port->applied_conf = dp_conf;
 	/* Failed route acquisition must remain retryable on the next update. */
 	port->applied_valid = false;
+	/* A low still owed from an earlier route is superseded. */
+	port->blink_moved = false;
 
 	/*
 	 * A direct DP-alt sink's HPD blink right after it came up: hold the HPD low,
@@ -1928,6 +1951,7 @@ int dcp_follow_activate(struct apple_dcp_typec_route *route,
 	}
 	slot->port->owner = route;
 	slot->port->preferred_route = route;
+	dcp_typec_blink_resume(slot->port);
 	return 0;
 }
 

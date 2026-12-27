@@ -161,7 +161,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         # owner's typec_blink_wq; deactivation and HPD back both cancel it.
         relink=(ROOT/'drivers/gpu/drm/apple/dcp-relink.h').read_text()
         actual=actual.replace('struct apple_dcp { int external_lock,external_error;','struct apple_dcp { int external_lock,external_error;\n     struct delayed_work typec_blink_wq;',1)
-        actual=actual.replace('struct apple_dcp_typec_port { int link,routes; bool typec_yielded;','struct apple_dcp_typec_port { int link,routes; bool typec_yielded; unsigned long hpd_up_at; bool blink_spent,blink_held,blink_irq; unsigned int blink_retries;',1)
+        actual=actual.replace('struct apple_dcp_typec_port { int link,routes; bool typec_yielded;','struct apple_dcp_typec_port { int link,routes; bool typec_yielded; unsigned long hpd_up_at; bool blink_spent,blink_held,blink_irq,blink_moved; unsigned int blink_retries;',1)
         actual=actual.replace('struct apple_dcp {','struct delayed_work { bool pending; };\nstruct apple_dcp {',1)
         extra+='''
     static unsigned long jiffies=100;
@@ -173,10 +173,13 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static int freezable_wq, blink_queues, blink_cancels;
     #define system_freezable_wq (&freezable_wq)
     static unsigned long blink_delay;
+    /* Another pipeline of the port, for a display that moves. */
+    static struct apple_dcp spare;
+    static struct apple_dcp_typec_route spare_route;
     static bool queue_delayed_work(int *wq,struct delayed_work *w,unsigned long delay)
-    { assert(wq==&freezable_wq&&w==&display.typec_blink_wq);if(w->pending)return false;w->pending=true;blink_queues++;blink_delay=delay;return true; }
+    { assert(wq==&freezable_wq&&(w==&display.typec_blink_wq||w==&spare.typec_blink_wq));if(w->pending)return false;w->pending=true;blink_queues++;blink_delay=delay;return true; }
     static bool cancel_delayed_work(struct delayed_work *w)
-    { assert(w==&display.typec_blink_wq);bool was=w->pending;w->pending=false;blink_cancels++;return was; }
+    { assert(w==&display.typec_blink_wq||w==&spare.typec_blink_wq);bool was=w->pending;w->pending=false;blink_cancels++;return was; }
     '''+''.join(m.group(0)+'\n' for m in re.finditer(r'^#define DCP_TYPEC_BLINK_\w+.*$',relink,re.M))
         extra+=block(relink,'static inline bool dcp_typec_blink_holds(')+'\n'
         if 'static inline bool dcp_typec_blink_back(' in relink:
@@ -199,7 +202,10 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     #define blink_warn(dev,fmt,ret,...) ((void)(dev),blink_warns++,blink_warn_ret=(ret))
     #define HAVE_BLINK_WORK 1
     '''
-            blink_work_fn=blink_work
+            # The other scenarios stub dcp_typec_port_attach(); a moved display
+            # runs the real one, which holds a low still owed on the new route.
+            blink_work_fn=blink_work+'\n'+apple_function(ROOT,'dcp_typec_blink_resume')+\
+                apple_function(ROOT,'dcp_typec_port_attach').replace('void dcp_typec_port_attach(','static void blink_port_attach(',1)
             # The provider moving the PHY runs between the display route's
             # prepare and its finish, without dcp_typec_fabric_lock: a hold's
             # work may run there.
@@ -550,8 +556,54 @@ static void blink_work_now(void)
       power_error=0;display.external_error=0;
       dcp_typec_route_deactivate(&route);
       assert(!port.blink_held&&!port.blink_retries&&!display.typec_blink_wq.pending);
-      display.external=was_external;
       puts("PASS the hold's work applies no borrowed altmode, retries transient unplug failures up to cap, and clears retry state");
+      /*
+       * (f) The display moves to another pipeline while its HPD low is held, as
+       * dcp_typec_move_off_hybrid_locked() moves it (0, 1), or stays on its own
+       * when the other one refuses (2). HPD is replayed high there, and the port
+       * controller does not report the same low again: the low is held on the
+       * route the port has now, and ends in an unplug, or HPD comes back (1).
+       */
+      struct typec_mux_dev spare_mux={.data=&spare_route};
+      spare_route=(struct apple_dcp_typec_route){.port=&port,.dcp=&spare,.typec_mux=&spare_mux};
+      for(int move=0;move<3;move++) {
+       struct apple_dcp_typec_route *to=move==2?&route:&spare_route;
+       port.owner=&route;
+       blink_rise(120000+10000*move);blink_hold();
+       port.hpd=false;
+       assert(dcp_typec_route_deactivate(&route)==0);
+       assert(!port.blink_held&&!display.typec_blink_wq.pending);
+       to->dcp->typec_connector=&connector;
+       port.owner=to;conns=connect_calls;blink_port_attach(&port);
+       fprintf(stderr,"moved in a hold (%d): hpd=%d held=%d pending=%d\n",move,port.hpd,port.blink_held,to->dcp->typec_blink_wq.pending);
+       assert(port.hpd&&connect_calls==conns+1);
+       before=stops;irqs=sink_irqs;
+       /* The low the port controller set last is not applied twice. */
+       assert(typec_mux_set(&mux,&blink_dp)==0&&stops==before);
+       assert(port.blink_held&&to->dcp->typec_blink_wq.pending&&blink_delay==DCP_TYPEC_BLINK_HOLD_MS);
+       if(move==1) {
+        blink_data.status=DP_STATUS_HPD_STATE;
+        assert(typec_mux_set(&mux,&blink_dp)==0&&port.hpd&&sink_irqs==irqs+1&&stops==before);
+       } else {
+        to->dcp->typec_blink_wq.pending=false;
+        dcp_typec_blink_work(&to->dcp->typec_blink_wq);
+        assert(!port.hpd&&!port.dp_hpd&&stops==before+1);
+       }
+       assert(!port.blink_held&&!to->dcp->typec_blink_wq.pending);
+      }
+      /* Without a route when HPD comes back: a new connect, and no hold for the route after it. */
+      port.owner=&route;
+      blink_rise(150000);blink_hold();
+      port.hpd=false;
+      assert(dcp_typec_route_deactivate(&route)==0);
+      port.owner=NULL;
+      blink_data.status=DP_STATUS_HPD_STATE;
+      assert(typec_mux_set(&mux,&blink_dp)==0&&port.hpd&&port.owner==&route);
+      assert(dcp_typec_route_deactivate(&route)==0);
+      blink_port_attach(&port);
+      assert(port.hpd&&!port.blink_held&&!display.typec_blink_wq.pending);
+      display.external=was_external;
+      puts("PASS an HPD low held when its display moves is held on the new route, and ends there");
      }
      #endif
      if(argv[1][0]=='w') {
@@ -777,6 +829,8 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
      return NULL;
     }
     static int dcp_typec_route_activate(struct apple_dcp_typec_route *r, void *xbar) { (void)xbar; r->selected = true; return 0; }
+    /* No HPD low was held before the first route. */
+    static void __attribute__((unused)) dcp_typec_blink_resume(struct apple_dcp_typec_port *port) { (void)port; }
     ''' + '\n'.join((block(fabric_core, 'bool dcp_fabric_waiting('),
                      apple_function(ROOT, 'dcp_typec_any_drm'),
                      apple_function(ROOT, 'dcp_typec_awaits_drm'),
