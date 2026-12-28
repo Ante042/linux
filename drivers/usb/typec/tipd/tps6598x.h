@@ -246,7 +246,10 @@
 #define CD321X_DATA_STATUS_HPD_LEVEL	     BIT(15)
 #define CD321X_DATA_STATUS_ACTIVE_CABLE	     BIT(22)
 #define CD321X_DATA_STATUS_USB4_CONNECTION   BIT(23)
-/* None of these with a power-only charger, which can still set DATA_CONNECTION */
+/*
+ * A power-only charger ends up with none of these, but can show USB3 for a moment after the
+ * plug, see cd321x_sleep_links(). It can still set DATA_CONNECTION.
+ */
 #define CD321X_DATA_LINKS	(TPS_DATA_STATUS_USB2_CONNECTION | \
 				 TPS_DATA_STATUS_USB3_CONNECTION | \
 				 TPS_DATA_STATUS_DP_CONNECTION | \
@@ -703,6 +706,7 @@ struct cd321x_sleep_state {
 };
 
 int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st);
+u32 cd321x_sleep_links(const struct cd321x_sleep_state *st);
 bool cd321x_sleep_mask(struct tps6598x *tps);
 void cd321x_sleep_unmask(struct tps6598x *tps, bool awake);
 /* INT_EVENT1 and INT_CLEAR1 as macOS reads and clears them at the wake: 13 bytes */
@@ -777,7 +781,6 @@ void sn201202x_idle_sleep_start(struct tps6598x *tps);
 void sn201202x_idle_sleep_stop(struct tps6598x *tps);
 extern const struct regmap_bus regmap_sn201202x;
 extern const struct tipd_contaminant_ops sn201202x_contaminant_ops;
-u32 sn201202x_sleep_links(const struct cd321x_sleep_state *st);
 enum typec_contaminant
 sn201202x_ldcm_decode(const u8 status[SN201202X_LDCM_STATUS_LEN]);
 int sn201202x_ldcm_update_state(void *ctx,

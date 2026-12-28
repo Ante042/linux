@@ -1981,6 +1981,48 @@ static int cd321x_check_setup(struct cd321x *cd321x, u64 event)
 	return 0;
 }
 
+/* Whether the source this port sinks from, if it does, is capable of USB communication */
+static int cd321x_source_usb_comm(struct tps6598x *tps, u32 status, bool *usb_comm)
+{
+	/* The PDO count, then the first PDO, vSafe5V, which carries the flags */
+	u8 caps[1 + sizeof(u32)];
+	int ret;
+
+	*usb_comm = false;
+	if (status & TPS_STATUS_PORTROLE)
+		return 0;
+	ret = tps6598x_block_read(tps, TPS_REG_RX_SOURCE_CAPS, caps, sizeof(caps));
+	if (!ret && (caps[0] & GENMASK(2, 0)))
+		*usb_comm = get_unaligned_le32(&caps[1]) & PDO_FIXED_USB_COMM;
+	return ret;
+}
+
+/**
+ * cd321x_sleep_links - The links that wake the system when they appear in system sleep
+ * @st: What was read from the controller
+ *
+ * A port attaches as a USB device before any data role swap, as it does to a
+ * charger, and a charger may still show a USB link for a moment after one:
+ * a USB link counts only with this port as the host, and from a power source
+ * only if the source is capable of USB communication.
+ *
+ * Return: the data status bits of those links.
+ */
+u32 cd321x_sleep_links(const struct cd321x_sleep_state *st)
+{
+	u32 links = st->data_status & (TPS_DATA_STATUS_DP_CONNECTION |
+				       TPS_DATA_STATUS_TBT_CONNECTION |
+				       CD321X_DATA_STATUS_USB4_CONNECTION);
+
+	if (st->data_status & TPS_DATA_STATUS_USB_DATA_ROLE)
+		return links;
+	if (!(st->status & TPS_STATUS_PORTROLE) && !st->usb_comm)
+		return links;
+	return links | (st->data_status & (TPS_DATA_STATUS_USB2_CONNECTION |
+					   TPS_DATA_STATUS_USB3_CONNECTION));
+}
+EXPORT_SYMBOL_GPL(cd321x_sleep_links);
+
 /**
  * cd321x_sleep_events - Acknowledge the events of a controller in system sleep
  * @tps: The controller, woken for this
@@ -1994,8 +2036,6 @@ static int cd321x_check_setup(struct cd321x *cd321x, u64 event)
  */
 int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st)
 {
-	/* The PDO count, then the first PDO, vSafe5V, which carries the flags */
-	u8 caps[1 + sizeof(u32)];
 	u64 event;
 	int ret;
 
@@ -2017,11 +2057,8 @@ int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st)
 	ret = tps6598x_read32(tps, TPS_REG_DATA_STATUS, &st->data_status);
 	if (!ret)
 		ret = tps6598x_read32(tps, TPS_REG_STATUS, &st->status);
-	if (!ret && !(st->status & TPS_STATUS_PORTROLE)) {
-		ret = tps6598x_block_read(tps, TPS_REG_RX_SOURCE_CAPS, caps, sizeof(caps));
-		if (!ret && (caps[0] & GENMASK(2, 0)))
-			st->usb_comm = get_unaligned_le32(&caps[1]) & PDO_FIXED_USB_COMM;
-	}
+	if (!ret)
+		ret = cd321x_source_usb_comm(tps, st->status, &st->usb_comm);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(cd321x_sleep_events);
@@ -2191,9 +2228,11 @@ EXPORT_SYMBOL_IF_KUNIT(cd321x_link_wake);
  * Thunderbolt or USB4 link now and had none when the sleep began. One plugged in while the system
  * already goes back to sleep stops that sleep. A link that was there before and comes back, as
  * when a dock's charger renegotiates, doesn't count, unless its cable was seen out in between.
+ * cd321x_sleep_links() says what counts as a link: a charger shows a USB3 link too at first.
  */
 static void cd321x_dark_wake_link(struct cd321x *cd321x, u32 status, u32 data_status)
 {
+	struct cd321x_sleep_state st = { .data_status = data_status, .status = status };
 	struct tps6598x *tps = &cd321x->tps;
 
 	lockdep_assert_held(&tps->lock);
@@ -2208,7 +2247,11 @@ static void cd321x_dark_wake_link(struct cd321x *cd321x, u32 status, u32 data_st
 		cd321x->sleep_link = false;
 		return;
 	}
-	if (cd321x->sleep_link || !(data_status & CD321X_DATA_LINKS))
+	if (cd321x->sleep_link)
+		return;
+	/* A source that can't be read counts as a charger until the port's next event. */
+	cd321x_source_usb_comm(tps, status, &st.usb_comm);
+	if (!cd321x_sleep_links(&st))
 		return;
 	cd321x->sleep_link = true;
 	cd321x_link_wake(cd321x);
