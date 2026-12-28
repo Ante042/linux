@@ -89,7 +89,8 @@ FUNCTIONS = [
     ('fabric', 'dcp_t8132_ext_m4_node'), ('fabric', 'dcp_is_t8132_ext'),
     ('fabric', 'dcp_t8132_ext_hw'), ('fabric', 'dcp_t8132_late_release'),
     ('fabric', 'dcp_t8132_link_report_late'),
-    ('fabric', 'dcp_fabric_hdmi_hpd_notified'),
+    ('fabric', 'dcp_fabric_hdmi_hpd_notified'), ('fabric', 'dcp_hdmi_set_hpd_raw'),
+    ('fabric', 'dcp_hdmi_hpd_notify'),
     ('dcp', 'dcp_session_locked'), ('dcp', 'dcp_session_valid_locked'),
     ('dcp', 'dcp_connect_session_valid_locked'), ('dcp', 'dcp_connect_session_valid'),
     ('dcp', 'dcp_typec_sessionless'), ('dcp', 'dcp_queue_typec_reconnect_locked'),
@@ -248,6 +249,17 @@ MUTATIONS = {
                                  '\t} else if (!port && READ_ONCE(dcp->hdmi_fw_hpd_low) &&\n'
                                  '\t\t   dcp_fabric_hdmi_hpd_notified(dcp)) {\n',
                                  '\t} else if (!port && READ_ONCE(dcp->hdmi_fw_hpd_low)) {\n'),
+    # The HPD notice reads the service before the acquire that makes it safe to read.
+    'hdmi-service-before-acquire': ('fabric',
+                                    '\tif (!dcp_fabric_hdmi_hpd_notified(dcp) ||\n'
+                                    '\t    !dptx_service_available(&dcp->dptxport[0]))\n'
+                                    '\t\treturn;\n'
+                                    '\t/* Only after the acquire above, which pairs with dptx_service_publish(). */\n'
+                                    '\tservice = READ_ONCE(dcp->dptxport[0].service);\n',
+                                    '\tservice = READ_ONCE(dcp->dptxport[0].service);\n'
+                                    '\tif (!dcp_fabric_hdmi_hpd_notified(dcp) ||\n'
+                                    '\t    !dptx_service_available(&dcp->dptxport[0]))\n'
+                                    '\t\treturn;\n'),
     # A connect keeps the drop latch of the display before it: its drop is never told.
     'connect-keeps-drop-latch': ('dcp',
                                  '\tif (!port)\n\t\tWRITE_ONCE(dcp->hdmi_hpd_drop_notified, false);\n'
@@ -694,7 +706,17 @@ static int dptxport_release_display(struct apple_epic_service *s)
 {
 	return dptxport_release_display_ticket(s, NULL);
 }
-static bool dptx_service_available(struct dptx_port *p) { return p->service; }
+/* The firmware publishes this service right before the availability check. */
+static struct apple_epic_service *published_at_check;
+static bool dptx_service_available(struct dptx_port *p)
+{
+	if (published_at_check) {
+		p->service = published_at_check;
+		published_at_check = NULL;
+	}
+	return p->service;
+}
+#define AFK_TIMEOUT_QUIET (1U << 31)
 
 /* The provider's binding, and its admission. */
 static bool binding_live = true;
@@ -739,10 +761,12 @@ static unsigned int afk_compact_orphans_drop(struct apple_dcp_afkep *ep)
 static void afk_late_replies_wake(struct apple_dcp_afkep *ep) { (void)ep; late_wakes++; }
 
 /* The rest of the pipeline, as a firmware-27 dcpext of the DRM device has it. */
-static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return true; }
+/* A fixed DP-to-HDMI output on 13.5 firmware instead of the Type-C one. */
+static bool fixed_dp2hdmi;
+static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return !fixed_dp2hdmi; }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { return d->dptx_tunnel; }
 static bool dcp_ext_dptx_607(struct apple_dcp *d) { (void)d; return false; }
-static bool dcp_dp2hdmi_link_optional(struct apple_dcp *d) { (void)d; return false; }
+static bool dcp_dp2hdmi_link_optional(struct apple_dcp *d) { (void)d; return fixed_dp2hdmi; }
 static bool dcp_uses_t6020_tunnel_flow(struct apple_dcp *d) { (void)d; return false; }
 /* A Type-C output: dcp_assert_hpd_before_link_wait() never reads a fixed HDMI HPD here. */
 static int gpiod_get_value_cansleep(void *gpio) { (void)gpio; assert(!"fixed HDMI HPD on a Type-C output"); return 0; }
@@ -1813,6 +1837,22 @@ static void hdmi_hpd_cases(void)
 	assert(dcp_dptx_disconnect(dcp, 0) == 0 && !dcp->dptxport[0].connected);
 	assert(!dcp->hdmi_hpd_drop_notified);
 	puts("ok hdmi hpd: a tunnel connects as before; its connect and release clear the drop latch");
+
+	/* The service comes up between the caller's look at the port and the notice's own. */
+	setup(&j713_27);
+	dcp->hdmi_hpd = dcp->dp2hdmi_pwren = dcp;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	fixed_dp2hdmi = true;
+	published_at_check = dcp->dptxport[0].service;
+	dcp->dptxport[0].service = NULL;
+	dcp_hdmi_hpd_notify(dcp, false);
+	assert(nrpcs == 1 && rpc_seen("hpd0") && dcp->hdmi_fw_hpd_low);
+	/* No service: nothing is sent. */
+	dcp->dptxport[0].service = NULL;
+	dcp_hdmi_hpd_notify(dcp, true);
+	assert(nrpcs == 1 && dcp->hdmi_fw_hpd_low);
+	fixed_dp2hdmi = false;
+	puts("ok hdmi hpd: the notice reads the service after it is available");
 }
 
 int main(void)
@@ -1840,6 +1880,7 @@ def build(tmp, name, sources):
     unit += define(sources['dcp'], 'DPTX_RECONNECT_DELAY')
     unit += define(sources['dcp'], 'DPTX_RECONNECT_RETRIES')
     unit += define(sources['dcp'], 'DCP_LINKCFG_POLL_MS')
+    unit += define(sources['fabric'], 'DCP_HDMI_HPD_NOTIFY_MS')
     unit += 'typedef bool apple_dp_tunnel_binding_live_t(void *);\n'
     unit += 'typedef int apple_dp_tunnel_binding_call_t(void *, int (*)(void *), void *);\n'
     unit += re.search(r'^struct afk_compact_fragment \{.*?^\};\n', sources['afk'], re.M | re.S).group(0)

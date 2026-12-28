@@ -871,9 +871,12 @@ void dcp_hdmi_hpd_notify(struct apple_dcp *dcp, bool hpd)
 
 	KUNIT_STATIC_STUB_REDIRECT(dcp_hdmi_hpd_notify, dcp, hpd);
 
-	service = READ_ONCE(dcp->dptxport[0].service);
-	if (!dcp_fabric_hdmi_hpd_notified(dcp) || !service ||
+	if (!dcp_fabric_hdmi_hpd_notified(dcp) ||
 	    !dptx_service_available(&dcp->dptxport[0]))
+		return;
+	/* Only after the acquire above, which pairs with dptx_service_publish(). */
+	service = READ_ONCE(dcp->dptxport[0].service);
+	if (!service)
 		return;
 	ret = dcp_hdmi_set_hpd_raw(service, hpd);
 	if (!hpd && (!ret || ret == -ETIMEDOUT))
