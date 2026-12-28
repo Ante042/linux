@@ -500,8 +500,7 @@ ASAHI_TESTS = {
     'dcp-crtc-release-tests.py': [([], PASS), (['--release-on-relink'], KILL),
                                   (['--keep-on-unplug'], KILL), (['--release-on-sleep'], KILL),
                                   (['--release-at-prepare'], KILL), (['--keep-after-sleep'], KILL),
-                                  (['--keep-on-safe'], KILL), (['--ignore-replug'], KILL),
-                                  (['--unlocked-blink'], KILL), (['--unasserted-blink-end'], KILL)],
+                                  (['--keep-on-safe'], KILL), (['--ignore-replug'], KILL)],
     'dcpext26-queue-tests.py': [([], PASS), (['--drop-v27-close'], KILL)],
     'xe-dg2-hold-ccs-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-ccs-gate',

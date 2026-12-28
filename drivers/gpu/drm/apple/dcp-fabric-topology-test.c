@@ -4,8 +4,6 @@
 #include <kunit/of.h>
 #include <kunit/platform_device.h>
 #include <kunit/test.h>
-#include <kunit/test-bug.h>
-#include <linux/usb/typec_dp.h>
 
 OF_OVERLAY_DECLARE(dcp_route_supplier_test);
 
@@ -894,92 +892,6 @@ static void topology_hdmi_fw_hpd_low_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp->hdmi_fw_hpd_low);
 }
 
-struct topology_sink_irq {
-	unsigned int calls;
-	int ret;
-};
-
-static int topology_sink_irq_stub(struct apple_dcp *dcp)
-{
-	struct topology_sink_irq *irq = kunit_get_current_test()->priv;
-
-	irq->calls++;
-	return irq->ret;
-}
-
-static void topology_unregister_mux(void *mux)
-{
-	typec_mux_unregister(mux);
-}
-
-/*
- * HPD back within a hold, and the sink request for it fails. The port
- * controller sets the same state again, without DP_STATUS_IRQ_HPD: the request
- * is sent again until it succeeds, and not after that.
- */
-static void topology_blink_request_owed_test(struct kunit *test)
-{
-	struct dcp_topology_test *t = topology_init(test);
-	struct apple_dcp_typec_route *route = &t->route[0][0];
-	struct apple_dcp_typec_port *port = &t->port[0];
-	struct apple_dcp *dcp = &t->dcp[0];
-	struct topology_sink_irq irq = { .ret = -EAGAIN };
-	struct typec_altmode alt = { .svid = USB_TYPEC_DP_SID };
-	struct typec_displayport_data dp = { .status = DP_STATUS_HPD_STATE, .conf = 0x405 };
-	struct typec_mux_state state = { .alt = &alt, .mode = TYPEC_DP_STATE_C, .data = &dp };
-	struct typec_mux_desc desc = {
-		.set = dcp_typec_route_set,
-		.drvdata = route,
-		.name = "dcp-topology-blink",
-	};
-	struct typec_mux_dev *mux;
-
-	mux = typec_mux_register(dcp->dev, &desc);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mux);
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, topology_unregister_mux, mux), 0);
-	test->priv = &irq;
-	kunit_activate_static_stub(test, dcp_dptx_sink_irq, topology_sink_irq_stub);
-	INIT_DELAYED_WORK(&dcp->typec_blink_wq, topology_noop);
-
-	/* A direct display on the port, its HPD low held; the request goes to the firmware. */
-	dcp->external_native = true;
-	dcp->typec_connector = &t->connector[0][0];
-	scoped_guard(mutex, &dcp_typec_fabric_lock) {
-		dcp->active_typec_route = route;
-		port->owner = route;
-		port->hpd = true;
-		port->dp_wanted = true;
-		port->dp_hpd = true;
-		port->applied_valid = true;
-		port->applied_alt = &alt;
-		port->applied_mode = state.mode;
-		port->applied_conf = dp.conf;
-		port->blink_spent = true;
-		port->blink_held = true;
-	}
-
-	KUNIT_EXPECT_EQ(test, dcp_typec_route_set(mux, &state), -EAGAIN);
-	KUNIT_EXPECT_EQ(test, irq.calls, 1U);
-	KUNIT_EXPECT_FALSE(test, port->blink_held);
-	KUNIT_EXPECT_EQ(test, dcp_typec_route_set(mux, &state), -EAGAIN);
-	KUNIT_EXPECT_EQ(test, irq.calls, 2U);
-	irq.ret = 0;
-	KUNIT_EXPECT_EQ(test, dcp_typec_route_set(mux, &state), 0);
-	KUNIT_EXPECT_EQ(test, irq.calls, 3U);
-	KUNIT_EXPECT_TRUE(test, port->hpd);
-
-	/* Another status change that asks for nothing */
-	dp.status |= DP_STATUS_ENABLED;
-	KUNIT_EXPECT_EQ(test, dcp_typec_route_set(mux, &state), 0);
-	KUNIT_EXPECT_EQ(test, irq.calls, 3U);
-
-	scoped_guard(mutex, &dcp_typec_fabric_lock) {
-		port->owner = NULL;
-		dcp->active_typec_route = NULL;
-	}
-	dcp->typec_connector = NULL;
-}
-
 static bool topology_drm_registered;
 
 static bool topology_awaits_drm(struct apple_dcp_typec_port *port)
@@ -1075,7 +987,6 @@ static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_hdmi_hpd_notified_test),
 	KUNIT_CASE(topology_hdmi_hpd_observed_notify_test),
 	KUNIT_CASE(topology_hdmi_fw_hpd_low_test),
-	KUNIT_CASE(topology_blink_request_owed_test),
 	KUNIT_CASE(topology_awaited_pipeline_test),
 	{}
 };

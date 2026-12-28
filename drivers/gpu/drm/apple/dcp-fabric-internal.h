@@ -46,10 +46,7 @@ struct apple_dcp_typec_port {
 	struct apple_dcp *split_dcp;
 	/* how long dpin1 waits for dpin0's tile hint before routing normally */
 	unsigned long tile_hint_deadline;
-	/*
-	 * last mux state acted on, to collapse the per-candidate notifications;
-	 * applied_alt is the port controller's and only compared, never followed
-	 */
+	/* last mux state acted on, to collapse the per-candidate notifications */
 	struct typec_altmode *applied_alt;
 	unsigned long applied_mode;
 	u32 applied_status;
@@ -94,20 +91,6 @@ struct apple_dcp_typec_port {
 	 */
 	struct apple_dcp_typec_route *tb_last[2];
 	unsigned long tb_last_until[2];
-	/*
-	 * A direct DP-alt sink's HPD blink, see dcp_typec_blink_holds(): when HPD went
-	 * high, whether that rise had its hold, whether an HPD low is held now (the
-	 * owner's typec_blink_wq ends it), whether HPD came back within the hold and the
-	 * sink request (IRQ_HPD) for it has not succeeded yet, whether the held low is
-	 * still owed because its route was let go of, and transient unplug retries after
-	 * the hold expired.
-	 */
-	unsigned long hpd_up_at;
-	bool blink_spent;
-	bool blink_held;
-	bool blink_irq;
-	bool blink_moved;
-	unsigned int blink_retries;
 };
 
 static_assert(offsetof(struct apple_dcp_typec_port, dpin_owner[1]) ==

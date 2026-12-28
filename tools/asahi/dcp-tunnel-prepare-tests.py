@@ -407,14 +407,6 @@ static struct apple_dcp *active_dcp;
 static struct phy *stale_old_phy;
 static struct mux_control *split_xbar_mux;
 static int dcp_typec_fabric_lock;
-/* A held HPD low goes on with the port's new route, once that is its owner. */
-static unsigned int blink_resumes;
-static struct apple_dcp_typec_route *blink_resumed_on;
-static void dcp_typec_blink_resume(struct apple_dcp_typec_port *port)
-{
-	blink_resumes++;
-	blink_resumed_on = port->owner;
-}
 static int mock_source_select_ret;
 static int mock_preselect_ret;
 static int mock_split_source_select_ret;
@@ -1045,8 +1037,6 @@ int main(void)
 
 		ret = dcp_follow_activate(&f.route, &slot);
 		CHECK(ret == 0);
-		/* Not after the refused activations of 10 and 10b. */
-		CHECK(blink_resumes == 1 && blink_resumed_on == &f.route);
 		CHECK(preselect_calls == 1 && phy_open_calls == 1 && !split_preselect_undo_calls);
 		CHECK(tunnel_rate_calls == 0 && f.port.split_dcp == &f.dcp &&
 		      f.dcp.split.phy == &f.route_phy);
