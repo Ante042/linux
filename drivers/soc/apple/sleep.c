@@ -5623,7 +5623,8 @@ EXPORT_SYMBOL_GPL(apple_sleep_lid_closed_wake);
 
 /*
  * macOS leaves a wake for a charger or a cable alone a dark one. With the lid closed
- * nothing there is for the user: sleep again.
+ * a charger needs nobody: sleep again. The port controllers' driver ends the dark wake for a
+ * dock or a display (cd321x_dark_wake_link()).
  */
 void apple_sleep_port_wake(bool lid_closed, unsigned int irq)
 {

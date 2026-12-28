@@ -467,11 +467,6 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 	struct typec_thunderbolt_switch_data tbt_switch_data = {
 		.state = TYPEC_THUNDERBOLT_SWITCH_OFF,
 	};
-	u32 data_links = TPS_DATA_STATUS_USB2_CONNECTION |
-			 TPS_DATA_STATUS_USB3_CONNECTION |
-			 TPS_DATA_STATUS_DP_CONNECTION |
-			 TPS_DATA_STATUS_TBT_CONNECTION |
-			 CD321X_DATA_STATUS_USB4_CONNECTION;
 	int ret = 0;
 
 	*display_busy = false;
@@ -482,7 +477,7 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 	 * while the controller keeps power delivery and partner state.
 	 */
 	if (!(st->data_status & TPS_DATA_STATUS_DATA_CONNECTION) ||
-	    !(st->data_status & data_links)) {
+	    !(st->data_status & CD321X_DATA_LINKS)) {
 		if (cd321x->state_valid && cd321x->state.mode == TYPEC_STATE_SAFE)
 			return 0;
 		cd321x->state.alt = NULL;
@@ -1629,6 +1624,10 @@ static int cd321x_prepare(struct tps6598x *tps)
 		cd321x->wake_apply = false;
 		cd321x->ssps_s3_sent = false;
 		cd321x->sleep_plug = tps->status & TPS_STATUS_PLUG_PRESENT;
+		/* A dark wake's re-entry belongs to the same sleep. */
+		if (!pm_dark_wake_window())
+			cd321x->sleep_link = cd321x->sleep_plug &&
+					     (tps->data_status & CD321X_DATA_LINKS);
 	}
 	/* Gate scheduling first; no worker may be drained under its mutex. */
 	cancel_delayed_work_sync(&cd321x->resume_work);
@@ -2176,14 +2175,55 @@ int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u3
 }
 EXPORT_SYMBOL_GPL(cd321x_wake_events);
 
+VISIBLE_IF_KUNIT void cd321x_link_wake(struct cd321x *cd321x)
+{
+	KUNIT_STATIC_STUB_REDIRECT(cd321x_link_wake, cd321x);
+
+	dev_info(cd321x->tps.dev,
+		 "a device or a display was plugged in during the sleep: a full wake\n");
+	pm_system_wakeup();
+}
+EXPORT_SYMBOL_IF_KUNIT(cd321x_link_wake);
+
+/*
+ * A port's wake with the lid closed is a dark one: for a charger nobody needs the system. A dock or
+ * a display is there to be used, so end the dark wake for a port that has a USB, DisplayPort,
+ * Thunderbolt or USB4 link now and had none when the sleep began. One plugged in while the system
+ * already goes back to sleep stops that sleep. A link that was there before and comes back, as
+ * when a dock's charger renegotiates, doesn't count, unless its cable was seen out in between.
+ */
+static void cd321x_dark_wake_link(struct cd321x *cd321x, u32 status, u32 data_status)
+{
+	struct tps6598x *tps = &cd321x->tps;
+
+	lockdep_assert_held(&tps->lock);
+	if (!pm_dark_wake_window())
+		return;
+	/* The cut's reset takes the link away and brings it back. */
+	if (apple_sleep_debug_link_cut_peek(tps->dev))
+		return;
+	/* A wet port's plug counts as gone, as in cd321x_connect() */
+	if (!(status & TPS_STATUS_PLUG_PRESENT) ||
+	    (tps->contaminant_ops && tps->contaminant != TYPEC_CONTAMINANT_NONE)) {
+		cd321x->sleep_link = false;
+		return;
+	}
+	if (cd321x->sleep_link || !(data_status & CD321X_DATA_LINKS))
+		return;
+	cd321x->sleep_link = true;
+	cd321x_link_wake(cd321x);
+}
+
 /*
  * In a dark wake the resume work, which acknowledges the events latched while asleep, stays
  * frozen. Tell apple-sleep here whether a cable came or went, or if the controller can't say.
  * The events stay latched for the resume work, unless cd321x_wake_events() took them already.
+ * Then see whether it was a dock or a display: with the lid closed only that ends the dark wake.
  */
 static void cd321x_resumed(struct tps6598x *tps)
 {
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	u32 status, data_status;
 	bool moved;
 	u64 event;
 
@@ -2198,6 +2238,9 @@ static void cd321x_resumed(struct tps6598x *tps)
 	if (moved || tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event) ||
 	    (event & APPLE_CD_REG_INT_PLUG_EVENT))
 		apple_sleep_plug_changed(tps->dev);
+	if (!tps6598x_read32(tps, TPS_REG_STATUS, &status) &&
+	    !tps6598x_read32(tps, TPS_REG_DATA_STATUS, &data_status))
+		cd321x_dark_wake_link(cd321x, status, data_status);
 }
 
 /*
@@ -2319,6 +2362,7 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 	if (event & tipd_apple_irq_mask(tps) & SN201202X_INT_DP_SID_UPDATE)
 		cd321x_dp_sid_event(container_of(tps, struct cd321x, tps));
 
+	cd321x_dark_wake_link(cd321x, status, tps->data_status);
 	/* Can be called uncondtionally since it will check for any changes itself */
 	cd321x_connect(tps, status);
 	goto err_unlock;
