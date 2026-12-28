@@ -3745,8 +3745,14 @@ int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable,
 			goto out_withdraw;
 	} else if (!port && READ_ONCE(dcp->hdmi_fw_hpd_low) &&
 		   dcp_fabric_hdmi_hpd_notified(dcp)) {
-		/* Told when this display drops HPD, the firmware is told that it is there, too. */
-		err = dptxport_set_hpd(dcp->dptxport[port].service, true);
+		/*
+		 * Told when this display drops HPD, the firmware is told that it is
+		 * there, too. Not while the converter boots, some 2.5 s after its
+		 * power-up: the firmware would train a link that is not there yet and
+		 * read a display without EDID. The converter raises HPD itself then.
+		 */
+		err = cold_converter ? 0 :
+		      dptxport_set_hpd(dcp->dptxport[port].service, true);
 		if (err)
 			dev_warn(dcp->dev, "HDMI: HPD high not passed to the firmware: %d\n", err);
 		else

@@ -249,6 +249,11 @@ MUTATIONS = {
                                  '\t} else if (!port && READ_ONCE(dcp->hdmi_fw_hpd_low) &&\n'
                                  '\t\t   dcp_fabric_hdmi_hpd_notified(dcp)) {\n',
                                  '\t} else if (!port && READ_ONCE(dcp->hdmi_fw_hpd_low)) {\n'),
+    # A converter that is still booting has the firmware's HPD raised over it.
+    'hdmi-hpd-high-cold-converter': ('dcp',
+                                     '\t\terr = cold_converter ? 0 :\n'
+                                     '\t\t      dptxport_set_hpd(',
+                                     '\t\terr = dptxport_set_hpd('),
     # The HPD notice reads the service before the acquire that makes it safe to read.
     'hdmi-service-before-acquire': ('fabric',
                                     '\tif (!dcp_fabric_hdmi_hpd_notified(dcp) ||\n'
@@ -1853,6 +1858,21 @@ static void hdmi_hpd_cases(void)
 	assert(nrpcs == 1 && dcp->hdmi_fw_hpd_low);
 	fixed_dp2hdmi = false;
 	puts("ok hdmi hpd: the notice reads the service after it is available");
+
+	/* Told low, released, plugged in again: the converter is cold the first time only. */
+	for (int cold = 1; cold >= 0; cold--) {
+		setup(&j713_27);
+		dcp->hdmi_hpd = dcp->dp2hdmi_pwren = dcp;
+		dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+		fixed_dp2hdmi = true;
+		dcp->hdmi_fw_hpd_low = true;
+		assert(dcp_dptx_connect_raw(dcp, 0, NULL, NULL, false, false, cold, NULL) == 0);
+		assert(dcp->dptxport[0].connected && !warns && !errs);
+		assert(rpc_seen("hpd1") == !cold && link_waits == !cold);
+		assert(!dcp->hdmi_fw_hpd_low);
+		fixed_dp2hdmi = false;
+	}
+	puts("ok hdmi hpd: a converter just powered up raises HPD itself, a running one is raised");
 }
 
 int main(void)
