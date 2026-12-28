@@ -663,15 +663,6 @@ int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 
 	dcp_tb_events_retire(dcp);
 
-	/* The port's next route holds the low again, see dcp_typec_blink_resume(). */
-	if (route->port->blink_held) {
-		cancel_delayed_work(&dcp->typec_blink_wq);
-		route->port->blink_held = false;
-		route->port->blink_moved = true;
-	}
-	route->port->blink_irq = false;
-	route->port->blink_retries = 0;
-
 	WRITE_ONCE(dcp->peer_starved, false);
 	WRITE_ONCE(dcp->typec_narrow, false);
 	/* A peer reserved for this route's display is not needed any more. */
