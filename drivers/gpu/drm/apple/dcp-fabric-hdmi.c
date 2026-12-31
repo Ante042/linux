@@ -643,7 +643,7 @@ void dcp_fabric_hdmi_waited_locked(struct apple_dcp *dcp)
 		booted = dcp->hdmi_converter_up &&
 			 ktime_ms_delta(dcp->hdmi_fw_hpd_low_at, dcp->hdmi_converter_up) <
 			 DCP_HDMI_CONVERTER_BOOT_MS;
-	if (booted && READ_ONCE(dcp->dptxport[0].link_rate))
+	if (0 && booted)
 		dcp_fabric_hdmi_forget_hpd_locked(dcp);
 	else
 		dcp_fabric_hdmi_raise_hpd_locked(dcp);
